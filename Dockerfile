@@ -1,0 +1,40 @@
+# Final API + demo page. One image, because the ingest pipeline needs system
+# packages Render's native Python runtime cannot install.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/app
+
+# tesseract-ocr-ara is the Arabic recognition model the ingest pipeline expects;
+# libglib2.0-0 and libgomp1 are what pymupdf and scipy load at import.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
+      libglib2.0-0 libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY infra/requirements-api.txt ./infra/requirements-api.txt
+COPY requirements-ingest.txt ./
+RUN pip install --no-cache-dir -r infra/requirements-api.txt -r requirements-ingest.txt
+
+COPY . .
+
+# One tessdata directory holding ara.traineddata, wherever the distro put it.
+RUN mkdir -p /app/tessdata \
+ && find /usr/share -name 'ara.traineddata' -exec cp -n {} /app/tessdata/ \; \
+ && ls -l /app/tessdata \
+ && test -s /app/tessdata/ara.traineddata
+
+ENV FINAL_TESSDATA_DIR=/app/tessdata \
+    FINAL_STORAGE_LOCAL_ROOT=/var/final-files \
+    FINAL_ENGINE_DATA_DIR=/var/final-engine-data
+
+RUN mkdir -p /var/final-files /var/final-engine-data
+
+EXPOSE 8000
+CMD ["sh", "/app/infra/entrypoint.sh"]
