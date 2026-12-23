@@ -46,6 +46,14 @@ PYEOF
 # content_jobs row and returns. app/jobs/ingest_worker.py is the process that
 # claims it. Without it every upload sits at status "queued" for ever, which is
 # exactly what happened on the first deploy.
+# One-off proof that this image can shape and render Arabic. Costs a couple of
+# seconds and only runs when the flag is set, so the flag is set for the deploy
+# that introduces the renderer and then turned off.
+if [ "${FINAL_PROVE_RENDER:-0}" = "1" ]; then
+    echo "[entrypoint] proving the Arabic renderer"
+    python /app/infra/prove_render.py || echo "[entrypoint] render proof FAILED (see above)"
+fi
+
 echo "[entrypoint] starting ingest worker"
 python -m app.jobs.ingest_worker --loop &
 
