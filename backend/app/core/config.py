@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     # Wall-clock budget for one chapter job, model calls included. Past this the
     # job fails with a sentence the student can read instead of a spinner.
     booklet_deadline_seconds: int = 420
+    # Operator diagnostics for the booklet queue. Empty means the route does not
+    # exist: an unset key is a closed door, not an open one.
+    booklet_ops_key: str = ""
     ingest_engine: str = "auto"
     ingest_dpi: int = 300
     ingest_ocr_lang: str = "ara"

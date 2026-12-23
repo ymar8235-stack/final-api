@@ -230,6 +230,16 @@ def _progress(job_id: uuid.UUID, *, stage: str, pct: int) -> None:
         traceback.print_exc()
 
 
+def _calls_today() -> list[dict]:
+    """The per-call record, if the model client was in this thread's context."""
+    try:
+        from final_engine import llm
+
+        return llm.calls()
+    except Exception:
+        return []
+
+
 def _fail(job_id: uuid.UUID, message: str, detail: str | None = None) -> None:
     """Mark the job failed, and say so on stdout first.
 
@@ -249,7 +259,14 @@ def _fail(job_id: uuid.UUID, message: str, detail: str | None = None) -> None:
             ),
             {
                 "msg": message,
-                "result": json.dumps({"error_detail": (detail or "")[-2000:]}),
+                "result": json.dumps(
+                    {
+                        "error_detail": (detail or "")[-2000:],
+                        # what each model did, so the failure is readable from the
+                        # row instead of from a log somebody else has to open
+                        "calls": _calls_today(),
+                    }
+                ),
                 "id": job_id,
             },
         )
@@ -311,6 +328,27 @@ def _keep_chapters(job_id: uuid.UUID, chapters: list[dict]) -> None:
         traceback.print_exc()
 
 
+def _keep_draft(job_id: uuid.UUID, chapter_n: int, draft: dict) -> None:
+    """A finished section goes into the row now, not at the end of the chapter.
+
+    A chapter that dies at section five resumes at section five instead of paying
+    for sections one to four again.
+    """
+    try:
+        with _session() as session:
+            session.execute(
+                text(
+                    "UPDATE booklet_jobs SET updated_at = now(), "
+                    "result = COALESCE(result, '{}'::jsonb) || CAST(:result AS jsonb) "
+                    "WHERE id = :id"
+                ),
+                {"result": json.dumps({"drafts": {str(chapter_n): draft}}), "id": job_id},
+            )
+            session.commit()
+    except Exception:
+        traceback.print_exc()
+
+
 # ---------------------------------------------------------------------------
 # Read phase: everything the build needs, read once, session closed before any
 # model call.
@@ -332,6 +370,7 @@ class _Plan:
     chapters_en: dict[int, str] = field(default_factory=dict)
     finished: list[dict] = field(default_factory=list)
     already: list[dict] = field(default_factory=list)
+    drafts: dict = field(default_factory=dict)
     problem: tuple[str, str] | None = None
 
 
@@ -377,6 +416,7 @@ def _load(job_id: uuid.UUID) -> _Plan | None:
         # same chapters twice. Chapters that exist as their own rows count too:
         # a student who built chapter three yesterday must not pay for it again
         # when he asks for the whole book today.
+        plan.drafts = (job.result or {}).get("drafts") or {}
         plan.finished = _finished_chapters(session, job)
         seen = {c.get("n") for c in plan.finished}
         plan.already = plan.finished + [
@@ -433,6 +473,7 @@ def _build(job_id: uuid.UUID) -> None:
           f"neurons_today={llm.neurons_spent()} chain={llm.describe_chain()}", flush=True)
 
     _progress(job_id, stage="building", pct=15)
+    llm.start_calls()
     llm.start_deadline(deadline)
     started_build = time.time()
     try:
@@ -449,6 +490,8 @@ def _build(job_id: uuid.UUID) -> None:
             existing=plan.already,
             chapters=[plan.chapter_n] if plan.chapter_n else None,
             on_chapter=lambda chapter: _keep_chapters(job_id, plan.already + [chapter]),
+            drafts=plan.drafts,
+            on_draft=lambda n, draft: _keep_draft(job_id, n, draft),
             on_progress=lambda stage, pct: _progress(job_id, stage=stage, pct=pct),
         )
     except booklet_agent.NoSuchChapter as exc:

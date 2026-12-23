@@ -97,6 +97,8 @@ def write_chapter(
     plan: dict | None = None,
     spine: list[dict] | None = None,
     max_repairs: int = 1,
+    draft: dict | None = None,
+    on_draft: Callable[[dict], None] | None = None,
 ) -> tuple[dict | None, dict]:
     """Plan, write, verify, repair. Returns the chapter and its report.
 
@@ -105,6 +107,8 @@ def write_chapter(
     a booklet and a dump. A planner that fails falls back to a plan built from the
     understand step, so a provider hiccup costs the ordering and never the chapter.
     """
+    pages_map = {page: body for page, body in _pages_of(text)}
+
     understanding = llm.complete_json(
         prompts.UNDERSTAND_PROMPT.format(
             book_title=book_title,
@@ -115,7 +119,7 @@ def write_chapter(
             chapter_text=text,
         ),
         system=prompts.UNDERSTAND_SYSTEM,
-        max_tokens=4096,
+        max_tokens=2000,
     )
     if plan is None:
         try:
@@ -129,38 +133,136 @@ def write_chapter(
                 understanding=understanding, brief=brief,
             )
     plan = planner.fix_budget(plan, max(2, round(brief.get("pages", 0) / max(1, brief.get("chapters", 12))) or 6))
-    teaching_brief = planner.writer_view(plan) + "\n\nاللي فهمناه من الفصل:\n" + _compact(understanding)
+    skeleton = planner.writer_view(plan)
+    topics = [t for t in (plan.get("topics") or []) if isinstance(t, dict)]
+    if not topics:
+        # A plan with no topics is still a chapter: write it in one section over
+        # the whole range rather than failing the student.
+        topics = [{"title": title_ar, "pages": [page_start, page_end],
+                   "importance": "core", "why_it_matters": "", "misconception": ""}]
+    if len(topics) == 1:
+        # One topic is one giant call, which is the shape that fails. A planner
+        # that fell back to the understand step gives one topic, and that must not
+        # turn a chapter back into a single 6,000-token request.
+        topics = _split_span(topics[0], page_start, page_end)
 
-    chapter = llm.complete_json(
-        prompts.WRITE_PROMPT.format(
-            n=n,
-            title_ar=title_ar,
-            page_start=page_start,
-            page_end=page_end,
-            brief=spec.brief_text(brief),
-            understanding=teaching_brief,
-            chapter_text=text,
-            questions_per_chapter=brief.get("questions_per_chapter", 10),
-            question_types="، ".join(brief.get("question_types") or ["short"]),
-            chapter_pages=max(2, round(brief.get("pages", 40) / max(1, brief.get("chapters", 12)))),
-        ),
-        system=prompts.WRITE_SYSTEM,
-        max_tokens=16384,
-    )
-    # which model actually wrote it: a booklet written by the fallback model must
-    # never be mistaken for the pinned one's output.
-    chapter["model"] = llm.used_model()
-    chapter.setdefault("n", n)
-    chapter.setdefault("title_ar", title_ar)
-    chapter.setdefault("page_start", page_start)
-    chapter.setdefault("page_end", page_end)
-    chapter["plan"] = plan
+    # The chapter is written one section at a time. One call for the whole object
+    # was the shape that failed: glm stops itself around 4,700 output tokens and a
+    # six-page chapter with tables and fifteen questions is more than that. A
+    # truncated object is worthless; a truncated section costs one retry.
+    draft = dict(draft or {})
+    sections: list[dict] = [s for s in (draft.get("sections") or []) if isinstance(s, dict)]
+    written = {str(sec.get("title") or "").strip() for sec in sections}
+    body_model = draft.get("body_model") or ""
+    for topic in topics:
+        topic_title = str(topic.get("title") or "").strip() or title_ar
+        if topic_title in written:
+            continue
+        span = [int(p) for p in (topic.get("pages") or []) if _as_page(p) in pages_map]
+        lo = min(span) if span else page_start
+        hi = max(span) if span else page_end
+        source_text = chapter_text(pages_map, lo, hi)
+        if not source_text.strip():
+            continue
+        section = llm.complete_json(
+            prompts.SECTION_PROMPT.format(
+                n=n,
+                title_ar=title_ar,
+                brief=spec.brief_text(brief),
+                skeleton=skeleton,
+                topic_title=topic_title,
+                pages="، ".join(str(p) for p in (span or [lo])) or str(lo),
+                why=topic.get("why_it_matters") or "",
+                misconception=topic.get("misconception") or "",
+                source_text=source_text,
+                already=_already_said(sections),
+                first_page=lo,
+            ),
+            system=prompts.WRITE_SYSTEM,
+            max_tokens=4096,
+        )
+        section.setdefault("title", topic_title)
+        section.setdefault("page", lo)
+        sections.append(section)
+        written.add(topic_title)
+        body_model = llm.used_model() or body_model
+        draft["sections"] = sections
+        draft["body_model"] = body_model
+        if on_draft:
+            on_draft(draft)
+
+    if not sections:
+        return None, {
+            "ok": False, "repairs": 0,
+            "failures": [{"kind": "empty", "detail": "no section could be written from the chapter's text"}],
+        }
+
+    # The intro is written after the sections, so it summarises the chapter that
+    # exists instead of the one that was planned.
+    frame = draft.get("frame") or {}
+    if not frame:
+        frame = llm.complete_json(
+            prompts.FRAME_PROMPT.format(
+                title_ar=title_ar,
+                brief=spec.brief_text(brief),
+                thesis=plan.get("thesis") or "",
+                sections_written="\n".join(
+                    f"- {sec.get('title')}: " + " | ".join(str(c) for c in (sec.get("claims") or [])[:2])
+                    for sec in sections
+                ),
+                unanswerable=_unanswerable_note(plan),
+            ),
+            system=prompts.WRITE_SYSTEM,
+            max_tokens=2048,
+        )
+        draft["frame"] = frame
+        if on_draft:
+            on_draft(draft)
+
+    questions = [q for q in (draft.get("questions") or []) if isinstance(q, dict)]
+    questions_model = draft.get("questions_model") or ""
+    if not questions:
+        got = llm.complete_json(
+            prompts.QUESTIONS_PROMPT.format(
+                title_ar=title_ar,
+                brief=spec.brief_text(brief),
+                body=_compact({"intro": frame.get("intro"), "points": frame.get("points")}, limit=6000),
+                questions_per_chapter=brief.get("questions_per_chapter", 10),
+                question_types="، ".join(brief.get("question_types") or ["short"]),
+            ),
+            system=prompts.WRITE_SYSTEM,
+            max_tokens=4096,
+        )
+        questions = [q for q in (got.get("questions") or []) if isinstance(q, dict)]
+        questions_model = llm.used_model() or ""
+        draft["questions"] = questions
+        draft["questions_model"] = questions_model
+        if on_draft:
+            on_draft(draft)
+
+    chapter = {
+        "n": n,
+        "title_ar": title_ar,
+        "title_en": "",
+        "page_start": page_start,
+        "page_end": page_end,
+        "intro": frame.get("intro") or "",
+        "sections": sections,
+        "points": [p for p in (frame.get("points") or []) if isinstance(p, dict)],
+        "definitions": [d for d in (frame.get("definitions") or []) if isinstance(d, dict)],
+        "questions": questions,
+        # which model actually wrote it: the prose and the questions can come from
+        # different rungs of the chain, and a chapter must never be credited to a
+        # model that did not write it.
+        "model": body_model or llm.used_model(),
+        "models": {"body": body_model, "questions": questions_model},
+        "plan": plan,
+    }
     if not chapter.get("title_en"):
         chapter["title_en"] = _clean_english_titles(chapters_en, n)
 
-    pages = {p: text for p, text in _pages_of(text)}
     report = verify.verify_chapter(
-        chapter, pages_text=pages, source_pages=page_end, brief=brief
+        chapter, pages_text=pages_map, source_pages=page_end, brief=brief
     )
     repairs = 0
     while not report["ok"] and repairs < max_repairs:
@@ -173,20 +275,81 @@ def write_chapter(
                     chapter_json=_compact(chapter, limit=24000),
                 ),
                 system=prompts.REPAIR_SYSTEM,
-                max_tokens=16384,
+                max_tokens=8192,
             )
         except (llm.LLMError, llm.LLMNotConfigured):
             break
         chapter.setdefault("n", n)
         chapter.setdefault("title_ar", title_ar)
         report = verify.verify_chapter(
-            chapter, pages_text=pages, source_pages=page_end, brief=brief
+            chapter, pages_text=pages_map, source_pages=page_end, brief=brief
         )
     report["repairs"] = repairs
     # A repair that did not fix it is not a pass. The chapter is dropped and
     # named in the booklet's verification block, never shipped with a claim the
     # book does not carry.
     return (chapter if report["ok"] else None), report
+
+
+SECTION_PAGES = 4
+
+
+def _split_span(topic: dict, page_start: int, page_end: int) -> list[dict]:
+    """Cut one topic's page range into section-sized pieces.
+
+    The planner is the step that decides the teaching order, and when it falls
+    back there is one topic for the whole chapter. Writing that as one section is
+    the 6,000-token request that truncates, so the range is cut here instead.
+    """
+    first = _as_page((topic.get("pages") or [page_start])[0]) or page_start
+    first = max(page_start, min(first, page_end))
+    span = page_end - first + 1
+    if span <= SECTION_PAGES:
+        return [topic]
+    pieces = max(2, min(6, round(span / SECTION_PAGES)))
+    step = span / pieces
+    out = []
+    for index in range(pieces):
+        lo = first + int(round(index * step))
+        hi = first + int(round((index + 1) * step)) - 1
+        if index == pieces - 1:
+            hi = page_end
+        out.append({
+            "title": f"{topic.get('title') or 'الفصل'} ({index + 1} من {pieces})",
+            "pages": list(range(lo, hi + 1)),
+            "importance": topic.get("importance") or "core",
+            "why_it_matters": topic.get("why_it_matters") or "",
+            "misconception": topic.get("misconception") or "",
+        })
+    return out
+
+
+def _as_page(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _already_said(sections: list[dict]) -> str:
+    """What the previous sections already claimed, so this one does not repeat it."""
+    claims: list[str] = []
+    for section in sections[-3:]:
+        for claim in (section.get("claims") or [])[:3]:
+            text = str(claim).strip()
+            if text:
+                claims.append(text)
+    if not claims:
+        return "مافيش أقسام قبله: ده أول قسم في الفصل، فابدأ من الموضوع على طول."
+    return "الأقسام اللي قبله قالت ده بالفعل، وما تعيدهوش:\n" + "\n".join(f"- {c}" for c in claims)
+
+
+def _unanswerable_note(plan: dict) -> str:
+    missing = plan.get("unanswerable") or []
+    if not missing:
+        return ""
+    topics = "، ".join(f"{m.get('topic')} ({m.get('why')})" for m in missing if isinstance(m, dict))
+    return f"الكتاب مبيغطيش: {topics}. ما تدّعيش إن الفصل شرحها."
 
 
 def _pages_of(text: str) -> list[tuple[int, str]]:
@@ -227,6 +390,8 @@ def build_booklet(
     max_repairs: int = 1,
     chapters: list[int] | None = None,
     max_chapters: int | None = None,
+    drafts: dict | None = None,
+    on_draft: Callable[[int, dict], None] | None = None,
 ) -> dict:
     """Run the whole chain over an ingested book and return the booklet model."""
     if not llm.configured():
@@ -290,6 +455,9 @@ def build_booklet(
             book_title=title_ar,
             chapters_en=chapters_en,
             max_repairs=max_repairs,
+            # a chapter that died at section five resumes at section five
+            draft=(drafts or {}).get(str(span["n"])),
+            on_draft=(lambda d, _n=span["n"]: on_draft(_n, d)) if on_draft else None,
         )
         reports.append(report)
         if chapter is None:

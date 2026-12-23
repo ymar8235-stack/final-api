@@ -227,7 +227,7 @@ def test_the_renderer_draws_intro_sections_examples_and_mcq():
 
 
 def _stub_model(monkeypatch, *, first_chapter, repair=None):
-    calls = {"plan": 0, "understand": 0, "write": 0, "repair": 0}
+    calls = {"plan": 0, "understand": 0, "sections": 0, "frame": 0, "questions": 0, "repair": 0}
 
     def fake(prompt, **kwargs):
         if "خطّط فصل" in prompt:
@@ -240,16 +240,30 @@ def _stub_model(monkeypatch, *, first_chapter, repair=None):
                     {"id": "t3", "title": "الاعتراف بالإيراد", "pages": [4], "importance": "supporting"},
                 ],
                 "teach_order": ["t1", "t3", "t2"],
-                "page_budget": {"t1": 2, "t2": 2, "t3": 2},
+                # the plan's budget has to sum to the brief's per-chapter target:
+                # one chapter, so the brief's 36 pages are 10 per chapter
+                "page_budget": {"t1": 4, "t2": 3, "t3": 3},
                 "assessment_focus": ["t1"],
                 "unanswerable": [],
             }
         if "اقرا الفصل كله" in prompt:
             calls["understand"] += 1
             return {"title_ar": "فصل", "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 3}]}
-        if "اكتب فصل" in prompt:
-            calls["write"] += 1
-            return dict(first_chapter)
+        if "اكتب قسم واحد" in prompt:
+            # the chapter is written one section at a time now
+            calls["sections"] += 1
+            section = dict(first_chapter["sections"][0])
+            return section
+        if "اكتب مقدمة فصل" in prompt:
+            calls["frame"] += 1
+            return {
+                "intro": first_chapter["intro"],
+                "points": first_chapter["points"],
+                "definitions": first_chapter.get("definitions") or [],
+            }
+        if "اكتب أسئلة فصل" in prompt:
+            calls["questions"] += 1
+            return {"questions": first_chapter["questions"]}
         calls["repair"] += 1
         return dict(repair if repair is not None else first_chapter)
 
@@ -275,10 +289,12 @@ def test_the_chain_runs_end_to_end_and_verifies(monkeypatch):
 
     calls = _stub_model(monkeypatch, first_chapter=written_chapter())
     model = booklet_agent.build_booklet(
-        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
         title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
     )
-    assert calls["understand"] == 1 and calls["write"] == 1
+    assert calls["understand"] == 1
+    # one call per plan topic, and the frame and questions written once each
+    assert calls["sections"] == 3 and calls["frame"] == 1 and calls["questions"] == 1
     assert model["chapters"] and model["verification"]["ok"]
     assert model["totals"]["questions"] == 2
 
@@ -289,7 +305,7 @@ def test_a_chapter_that_fails_verification_goes_back_once_and_then_ships(monkeyp
     broken = written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}])
     calls = _stub_model(monkeypatch, first_chapter=broken, repair=written_chapter())
     model = booklet_agent.build_booklet(
-        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
         title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
     )
     assert calls["repair"] == 1
@@ -303,7 +319,7 @@ def test_a_chapter_that_never_passes_is_dropped_not_shipped(monkeypatch):
     broken = written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}])
     _stub_model(monkeypatch, first_chapter=broken, repair=broken)
     model = booklet_agent.build_booklet(
-        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
         title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
     )
     assert model["chapters"] == []
@@ -318,10 +334,10 @@ def test_a_chapter_already_written_is_not_written_again(monkeypatch):
     calls = _stub_model(monkeypatch, first_chapter=written_chapter())
     kept = written_chapter(n=1, title_ar="الأول")
     model = booklet_agent.build_booklet(
-        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
         title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
         existing=[kept],
     )
-    assert calls["understand"] == 0 and calls["write"] == 0
+    assert calls["understand"] == 0 and calls["sections"] == 0
     assert [c["n"] for c in model["chapters"]] == [1]
     assert model["chapters"][0]["title_ar"] == "الأول"

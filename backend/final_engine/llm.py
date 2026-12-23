@@ -318,6 +318,26 @@ def _chain() -> list[str]:
 # did not write it.
 _USED_MODEL: ContextVar[str] = ContextVar("booklet_used_model", default="")
 
+# One record per attempt, per context. The worker stores it with the job, so a
+# failed chapter can be read from the row instead of from a log somebody else
+# has to open. Not a global: two jobs in one worker must not mix their calls.
+_CALLS: ContextVar[list | None] = ContextVar("booklet_calls", default=None)
+
+
+def start_calls() -> None:
+    """Begin recording this job's calls."""
+    _CALLS.set([])
+
+
+def calls() -> list[dict]:
+    return list(_CALLS.get() or [])
+
+
+def _record(**fields) -> None:
+    log = _CALLS.get()
+    if log is not None:
+        log.append(fields)
+
 
 def models() -> list[str]:
     return _chain()
@@ -531,7 +551,7 @@ def _provider_status(detail: str) -> str:
     return match.group(1) if match else ""
 
 
-def _answer_text(data: dict, entry: ModelEntry) -> str:
+def _answer_text(data: dict, entry: ModelEntry) -> tuple[str, str | None]:
     """The text of the answer, or an error that says which kind of nothing it was."""
     try:
         message = data["choices"][0]["message"]
@@ -539,23 +559,24 @@ def _answer_text(data: dict, entry: ModelEntry) -> str:
         raise LLMError(
             f"unexpected provider shape from {entry.label}: {json.dumps(data)[:400]}"
         ) from exc
+    choices = data.get("choices") or [{}]
+    finish = (choices[0] or {}).get("finish_reason")
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
         # Not an HTTP error, and the trap the chain has to catch: a model that
         # spent its output tokens thinking answers 200 with an empty string, and
         # a chain that only watches status codes ships a blank chapter.
-        choices = data.get("choices") or [{}]
         raise LLMHTTPError(
             f"{entry.label} returned an empty answer "
             f"(finish_reason={choices[0].get('finish_reason')!r})",
             status=0,
             retry_same=False,
         )
-    return content
+    return content, finish
 
 
 def _call(entry: ModelEntry, system: str, messages: list[dict], *, json_mode: bool,
-          temperature: float, max_tokens: int, timeout: int) -> str:
+          temperature: float, max_tokens: int, timeout: int) -> tuple[str, str | None]:
     url = f"{entry.base.rstrip('/')}/chat/completions"
     payload: dict = {
         "model": entry.model,
@@ -669,7 +690,10 @@ def complete(
                 )
                 started = time.time()
                 try:
-                    answer = future.result(timeout=per_call + 5)
+                    answer, finish = future.result(timeout=per_call + 5)
+                    _record(model=entry.label, attempt=attempt + 1, per_call=per_call,
+                            result="ok", elapsed=round(time.time() - started, 1),
+                            finish_reason=finish, neurons=neurons_spent())
                     _log(f"model={entry.label} attempt={attempt + 1} timeout={per_call}s "
                          f"result=ok elapsed={time.time() - started:.1f}s "
                          f"neurons={neurons_spent()}")
@@ -678,6 +702,8 @@ def complete(
                     # job stops waiting. One abandoned thread is cheaper than a
                     # student watching a spinner.
                     pool.shutdown(wait=False)
+                    _record(model=entry.label, attempt=attempt + 1, per_call=per_call,
+                            result="timeout", elapsed=round(time.time() - started, 1))
                     _log(f"model={entry.label} attempt={attempt + 1} timeout={per_call}s "
                          f"result=TIMEOUT elapsed={time.time() - started:.1f}s")
                     raise LLMHTTPError(
@@ -703,6 +729,8 @@ def complete(
                              f"result=unparseable {str(exc)[:160]} -> repairing once")
                         msgs = _repair_messages(msgs, answer, exc)
                         continue
+                    _record(model=entry.label, attempt=attempt + 1, per_call=per_call,
+                            result="unparseable", error=str(exc)[:300])
                     attempts.append(
                         f"{entry.label} {exc} | it wrote: {answer[:240]!r}"
                     )
@@ -721,6 +749,9 @@ def complete(
                 label = f"{entry.label} {exc.status} {reason}".strip()
                 _log(f"model={entry.label} attempt={attempt + 1} result=error "
                      f"status={exc.status} {exc.provider_status} {str(exc)[:160]}")
+                _record(model=entry.label, attempt=attempt + 1, per_call=per_call,
+                        result="error", status=exc.status, reason=reason,
+                        error=str(exc)[:300])
                 if label not in attempts:
                     attempts.append(label)
                 if not exc.retryable:

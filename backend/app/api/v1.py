@@ -12,6 +12,7 @@ from app.modules.catalog.router import router as catalog_router
 from app.modules.identity.router import me_router
 from app.modules.identity.router import router as auth_router
 from app.modules.library.router import router as library_router
+from app.modules.ops.router import router as ops_router
 from app.modules.study.router import router as study_router
 
 api_router = APIRouter()
@@ -21,3 +22,4 @@ api_router.include_router(academic_router)
 api_router.include_router(catalog_router)
 api_router.include_router(library_router)
 api_router.include_router(study_router)
+api_router.include_router(ops_router)

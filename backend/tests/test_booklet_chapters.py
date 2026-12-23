@@ -70,7 +70,7 @@ def _chapter(n: int, start: int | None = None) -> dict:
 
 def _stub(monkeypatch):
     """A model that answers every prompt, counting the ones that cost writing."""
-    calls = {"plan": 0, "understand": 0, "write": 0, "written": []}
+    calls = {"plan": 0, "understand": 0, "sections": 0, "section_pages": [], "written": []}
 
     def fake(prompt, **kwargs):
         if "خطّط فصل" in prompt:
@@ -90,11 +90,23 @@ def _stub(monkeypatch):
         if "اقرا الفصل كله" in prompt:
             calls["understand"] += 1
             return {"title_ar": "فصل", "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 1}]}
-        calls["write"] += 1
-        # the write prompt carries the chapter it is writing, so the stub can
-        # answer for that chapter even when a repair asks again
         import re as _re
 
+        if "اكتب قسم واحد" in prompt:
+            # one call per section now: the section carries its own schema
+            calls["sections"] += 1
+            n = int(_re.search(r'الفصل (\d+) من المذكرة', prompt).group(1))
+            start = int(_re.search(r'"page":\s*(\d+)', prompt).group(1))
+            calls["section_pages"].append(start)
+            calls["written"].append(n)
+            return dict(_chapter(n, start)["sections"][0])
+        if "اكتب مقدمة فصل" in prompt:
+            chapter = _chapter(1, 1)
+            return {"intro": chapter["intro"], "points": chapter["points"],
+                    "definitions": chapter["definitions"]}
+        if "اكتب أسئلة فصل" in prompt:
+            return {"questions": []}
+        # the repair prompt carries the chapter it is repairing
         n = int(_re.search(r'"n":\s*(\d+)', prompt).group(1))
         start = int(_re.search(r'"page_start":\s*(\d+)', prompt).group(1))
         calls["written"].append(n)
@@ -105,7 +117,7 @@ def _stub(monkeypatch):
     return calls
 
 
-BRIEF = {"pages": 0, "chapters": 3, "questions_per_chapter": 0, "question_types": ["short"]}
+BRIEF = {"pages": 18, "chapters": 3, "questions_per_chapter": 0, "question_types": ["short"]}
 
 
 def test_whole_book_takes_a_finished_chapter_instead_of_rebuilding(monkeypatch):
@@ -353,7 +365,7 @@ def test_a_book_with_no_detectable_chapters_becomes_one_span(monkeypatch):
         student="أحمد عمار", source_pages=2, chapters=[1],
     )
     assert len(model["chapters"]) == 1
-    assert calls["written"] == [1]
+    assert set(calls["written"]) == {1}
 
 
 def test_asking_for_a_chapter_the_book_does_not_have_names_the_ones_it_has(monkeypatch):
