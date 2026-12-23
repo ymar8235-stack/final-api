@@ -16,7 +16,25 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
       libglib2.0-0 libgomp1 \
+      chromium fonts-noto-core \
  && rm -rf /var/lib/apt/lists/*
+
+# Chromium flags a container needs, enforced here rather than remembered by the
+# renderer. --disable-dev-shm-usage is the important one: a container's /dev/shm
+# is 64 MB by default and headless Chrome crashes without this. These wrappers
+# sit in /usr/local/bin, which precedes /usr/bin on PATH, so any caller that runs
+# `chromium`, `chromium-browser`, `google-chrome` or `google-chrome-stable` gets
+# them whether it knows about them or not.
+RUN printf '%s\n' '#!/bin/sh' \
+      'exec /usr/bin/chromium \' \
+      '  --no-sandbox --disable-dev-shm-usage --disable-gpu --no-zygote \' \
+      '  --renderer-process-limit=1 --js-flags=--max-old-space-size=192 "$@"' \
+      > /usr/local/bin/chromium-container \
+ && chmod +x /usr/local/bin/chromium-container \
+ && for name in chromium chromium-browser google-chrome google-chrome-stable; do \
+        ln -sf /usr/local/bin/chromium-container "/usr/local/bin/$name"; \
+    done \
+ && /usr/local/bin/chromium-container --version
 
 WORKDIR /app
 

@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.db import _session_factory
+from app.jobs import instance_lock
 from app.modules.library import quality, storage
 from app.modules.library.models import (
     ContentJob,
@@ -366,6 +367,16 @@ def persist_contract(session: Session, blob: DocumentBlob, contract: dict) -> di
 
 
 def run_job(job_id: uuid.UUID) -> None:
+    """Run one job while holding the instance lock.
+
+    The lock is what stops an ingest and a booklet render running at the same
+    time on a 512 MB instance. See app/jobs/instance_lock.py.
+    """
+    with instance_lock.one_job_at_a_time():
+        _run_job(job_id)
+
+
+def _run_job(job_id: uuid.UUID) -> None:
     from ingest import IngestError, ingest_file
 
     session: Session = _session_factory()()
