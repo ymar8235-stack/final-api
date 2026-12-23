@@ -304,6 +304,52 @@ def test_an_empty_answer_falls_through_to_the_next_model(monkeypatch, stub_facto
     assert blank.seen == []  # never even asked: the empty answer moved on at once
 
 
+def test_one_repair_saves_the_same_model(monkeypatch, stub_factory):
+    """Nearly-valid JSON is cheaper to fix than to re-buy from another model.
+
+    A second identical call repeats the same mistake; the model's own text plus
+    the parse error is a different question, and it costs one call instead of a
+    whole chapter from the next entry in the chain.
+    """
+    stub = stub_factory(answer={"thesis": "x"})
+    _configure(monkeypatch, base=stub.url, models="only")
+    sent: list[dict] = []
+
+    def post(url, payload, headers, timeout):
+        sent.append(payload)
+        if len(sent) == 1:
+            return {"choices": [{"message": {"content": '{"thesis": "أ", }'}}]}
+        return {"choices": [{"message": {"content": '{"thesis": "أ"}'}}]}
+
+    monkeypatch.setattr(llm, "_post", post)
+    got, model = llm.complete_json_with_model("اكتب", retries=0)
+    assert got["thesis"] == "أ"
+    assert model == "gemini:only"
+    assert len(sent) == 2
+    # the repair call carries the bad answer and the error, not just the prompt
+    roles = [m["role"] for m in sent[1]["messages"]]
+    assert roles == ["user", "assistant", "user"]
+    assert "JSON" in sent[1]["messages"][-1]["content"]
+
+
+def test_the_failure_names_the_json_error_and_what_the_model_wrote(monkeypatch, stub_factory):
+    """The row has to say line 38 col 9 and show the text, or we guess next time."""
+    stub = stub_factory(answer={"thesis": "x"})
+    _configure(monkeypatch, base=stub.url, models="only")
+    broken = '{"thesis": "أ",\n "sections": [ {oops} ] }'
+    monkeypatch.setattr(
+        llm, "_post",
+        lambda url, payload, headers, timeout: {
+            "choices": [{"message": {"content": broken}}]
+        },
+    )
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete_json("اكتب", retries=0)
+    message = str(caught.value)
+    assert "invalid JSON at line" in message
+    assert "it wrote" in message
+
+
 def test_an_empty_answer_is_never_returned_to_the_caller(monkeypatch, stub_factory):
     """200 with content "" is not an answer, and it cost 526 neurons to get.
 

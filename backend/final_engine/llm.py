@@ -552,6 +552,26 @@ def _call(entry: ModelEntry, system: str, messages: list[dict], *, json_mode: bo
     return _answer_text(data, entry)
 
 
+JSON_REPAIR_PROMPT = (
+    "الجواب اللي فوق مش JSON صالح: {error}\n"
+    "رجّع نفس المحتوى JSON صالح بس، من غير أي كلام قبله أو بعده، "
+    "ومن غير ما تزوّد أو تنقص حاجة."
+)
+
+
+def _repair_messages(messages: list[dict], answer: str, exc: Exception) -> list[dict]:
+    """The same model's own answer, with the parse error, asking for valid JSON.
+
+    Cheaper than paying another model for the whole chapter, and a different
+    question from a plain retry: a second identical call repeats the same
+    mistake, while the error and its own text give it something to correct.
+    """
+    return list(messages) + [
+        {"role": "assistant", "content": answer[:8000]},
+        {"role": "user", "content": JSON_REPAIR_PROMPT.format(error=str(exc)[:300])},
+    ]
+
+
 def complete(
     prompt: str,
     *,
@@ -572,9 +592,10 @@ def complete(
     prompt.
 
     `parse` is the second half of the same rule: an answer that cannot be parsed
-    is not an answer, and it moves down the chain exactly like an empty one. Left
-    outside the loop it is worse than an empty answer, because the whole chain has
-    already been paid for by the time anyone looks at the text.
+    is not an answer. Left outside the loop it is worse than an empty answer,
+    because the whole chain has already been paid for by the time anyone looks at
+    the text. Order: repair once with the same model, then the next model, then
+    fail with the attempts list.
     """
     entries = [e for e in _entries() if e.usable]
     if not entries:
@@ -586,14 +607,14 @@ def complete(
     attempts: list[str] = []
     last: Exception | None = None
     for entry in entries:
-        left = remaining()
-        if left is not None and left <= 5:
-            break
-        per_call_cap = entry.timeout_s or timeout
-        for attempt in range(retries + 1):
+        msgs = list(messages)
+        repairs_left = 1 if parse is not None else 0
+        attempt = 0
+        while attempt <= retries:
             left = remaining()
             if left is not None and left <= 5:
                 break
+            per_call_cap = entry.timeout_s or timeout
             per_call = per_call_cap if left is None else int(
                 min(per_call_cap, max(10, left))
             )
@@ -607,7 +628,7 @@ def complete(
                     _call,
                     entry,
                     system,
-                    messages,
+                    msgs,
                     json_mode=json_mode,
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -616,7 +637,6 @@ def complete(
                 started = time.time()
                 try:
                     answer = future.result(timeout=per_call + 5)
-                    _USED_MODEL.set(entry.label)
                     _log(f"model={entry.label} attempt={attempt + 1} timeout={per_call}s "
                          f"result=ok elapsed={time.time() - started:.1f}s "
                          f"neurons={neurons_spent()}")
@@ -632,17 +652,27 @@ def complete(
                     ) from exc
                 pool.shutdown(wait=False)
                 if parse is None:
+                    _USED_MODEL.set(entry.label)
                     return answer
                 try:
-                    return parse(answer)
+                    parsed = parse(answer)
                 except LLMError as exc:
-                    # the model answered and the answer is unusable: same class
-                    # as an empty string, and the next model may do better
                     last = exc
-                    attempts.append(f"{entry.label} unusable answer: {str(exc)[:120]}")
+                    if repairs_left:
+                        # one repair with the same model, then the next model
+                        repairs_left -= 1
+                        _log(f"model={entry.label} attempt={attempt + 1} "
+                             f"result=unparseable {str(exc)[:160]} -> repairing once")
+                        msgs = _repair_messages(msgs, answer, exc)
+                        continue
+                    attempts.append(
+                        f"{entry.label} {exc} | it wrote: {answer[:240]!r}"
+                    )
                     _log(f"model={entry.label} attempt={attempt + 1} "
-                         f"result=unparseable {str(exc)[:160]}")
+                         f"result=unparseable after repair {str(exc)[:160]}")
                     break
+                _USED_MODEL.set(entry.label)
+                return parsed
             except LLMBudgetExhausted:
                 raise
             except LLMHTTPError as exc:
@@ -671,6 +701,7 @@ def complete(
                 attempts.append(f"{entry.label} {exc}")
                 if attempt < retries:
                     _sleep_within_deadline(2 * (attempt + 1))
+            attempt += 1
     spent = _DEADLINE_SECONDS.get()
     used = f"{spent}s" if spent else "no deadline"
     raise LLMError(f"every model in the chain failed ({used}): " + "؛ ".join(attempts)) from last
@@ -694,7 +725,12 @@ def _loads(text: str) -> dict:
     try:
         return json.loads(raw[start : end + 1])
     except json.JSONDecodeError as exc:
-        raise LLMError(f"invalid JSON from the model: {exc}: {text[start:start + 300]}") from exc
+        # the line and column are what makes a bad answer diagnosable, and the
+        # text itself is what makes it fixable
+        raise LLMError(
+            f"invalid JSON at line {exc.lineno} col {exc.colno}: {exc.msg} | "
+            f"it wrote: {text[start:start + 300]!r}"
+        ) from exc
 
 
 def complete_json(prompt: str, **kwargs) -> dict:
