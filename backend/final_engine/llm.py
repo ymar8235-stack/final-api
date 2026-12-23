@@ -44,6 +44,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextvars import ContextVar
 import urllib.error
 import urllib.request
 
@@ -265,24 +266,28 @@ def _anthropic(system: str, messages: list[dict], *, json_mode: bool, temperatur
 # is wall clock for the whole job, not per call, because three models times two
 # retries times a long timeout is eighteen minutes of a student watching a
 # spinner. Whoever runs a job calls `start_deadline()` first.
-_DEADLINE: float | None = None
-_DEADLINE_SECONDS = 0
+# Per context, not per process. A module global is shared by every job in the
+# worker, so one job finishing wipes another job's deadline and the second one
+# runs unbounded. That race only shows up when two jobs overlap, which is exactly
+# when a stuck job is being watched.
+_DEADLINE: ContextVar[float | None] = ContextVar("booklet_deadline", default=None)
+_DEADLINE_SECONDS: ContextVar[int] = ContextVar("booklet_deadline_seconds", default=0)
 
 
 def start_deadline(seconds: int = 240) -> None:
     """Bound the whole chain, not just each request."""
-    global _DEADLINE, _DEADLINE_SECONDS
-    _DEADLINE = time.time() + max(30, int(seconds))
-    _DEADLINE_SECONDS = int(seconds)
+    _DEADLINE.set(time.time() + max(30, int(seconds)))
+    _DEADLINE_SECONDS.set(int(seconds))
 
 
 def clear_deadline() -> None:
-    global _DEADLINE
-    _DEADLINE = None
+    _DEADLINE.set(None)
+    _DEADLINE_SECONDS.set(0)
 
 
 def remaining() -> float | None:
-    return None if _DEADLINE is None else _DEADLINE - time.time()
+    deadline = _DEADLINE.get()
+    return None if deadline is None else deadline - time.time()
 
 
 def complete(
@@ -367,7 +372,8 @@ def complete(
                 if attempt < retries:
                     time.sleep(2 * (attempt + 1))
     _model_override("")
-    used = f"{_DEADLINE_SECONDS}s" if _DEADLINE_SECONDS else "no deadline"
+    spent = _DEADLINE_SECONDS.get()
+    used = f"{spent}s" if spent else "no deadline"
     raise LLMError(f"every model in the chain failed ({used}): " + "؛ ".join(attempts)) from last
 
 

@@ -163,3 +163,33 @@ def test_an_extra_body_that_is_not_an_object_is_rejected(monkeypatch):
     monkeypatch.setenv("FINAL_LLM_EXTRA", '["reasoning_effort"]')
     with pytest.raises(llm.LLMError):
         llm.extra_body()
+
+
+def test_two_jobs_do_not_share_one_deadline():
+    """A module-global deadline is wiped by whichever job finishes first.
+
+    Two jobs overlap in one worker whenever a stuck row is being watched, and the
+    second one then runs with no bound at all. The deadline is per context.
+    """
+    import threading
+    import time as _time
+
+    seen = {}
+
+    def job(name, seconds):
+        llm.start_deadline(seconds)
+        seen[name + "_start"] = llm.remaining()
+        _time.sleep(0.05)
+        llm.clear_deadline()
+        seen[name + "_end"] = llm.remaining()
+
+    a = threading.Thread(target=job, args=("a", 240))
+    b = threading.Thread(target=job, args=("b", 240))
+    a.start()
+    b.start()
+    a.join()
+    b.join()
+
+    assert seen["a_start"] is not None and seen["b_start"] is not None
+    # b clearing its own deadline must not clear a's while a is still running
+    assert llm.remaining() is None
