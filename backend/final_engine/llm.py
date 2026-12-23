@@ -43,6 +43,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import urllib.error
 import urllib.request
 
@@ -323,7 +324,13 @@ def complete(
                 break
             per_call = timeout if left is None else int(min(timeout, max(10, left)))
             try:
-                return call(
+                # A socket timeout is per read, not per call: a provider that
+                # drips bytes resets it and a job sits in `writing` forever. The
+                # call runs in a thread we stop waiting for, so the deadline is a
+                # wall and not a hope.
+                pool = ThreadPoolExecutor(max_workers=1)
+                future = pool.submit(
+                    call,
                     system,
                     messages,
                     json_mode=json_mode,
@@ -331,6 +338,16 @@ def complete(
                     max_tokens=max_tokens,
                     timeout=per_call,
                 )
+                try:
+                    answer = future.result(timeout=per_call + 5)
+                except FutureTimeout as exc:
+                    # Do not wait for it: the point of the deadline is that the
+                    # job stops waiting. One abandoned thread is cheaper than a
+                    # student watching a spinner.
+                    pool.shutdown(wait=False)
+                    raise LLMHTTPError(f"{model} did not answer in {per_call}s", status=0) from exc
+                pool.shutdown(wait=False)
+                return answer
             except LLMHTTPError as exc:
                 last = exc
                 label = f"{model} {exc.status} {exc.provider_status}".strip()
