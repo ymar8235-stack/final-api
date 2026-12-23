@@ -412,6 +412,16 @@ def start_inline_worker(poll_seconds: int = POLL_SECONDS) -> "threading.Thread":
     """
     import threading
 
+    # Boot-time sweep before the first claim: a replaced container is the most
+    # common way a row is orphaned, and this catches it in the same second the
+    # process starts instead of waiting out the deadline.
+    try:
+        freed = reap_stale()
+        if freed:
+            print(f"reaped {freed} booklet job(s) orphaned by a restart")
+    except Exception:
+        traceback.print_exc()
+
     def _loop() -> None:
         while True:
             try:
@@ -435,6 +445,13 @@ def main() -> int:
         built = run_one()
         print("built one booklet" if built else "queue empty")
         return 0
+    # the standalone worker sweeps once on boot too
+    try:
+        freed = reap_stale()
+        if freed:
+            print(f"reaped {freed} booklet job(s) orphaned by a restart")
+    except Exception:
+        traceback.print_exc()
     while True:
         if not run_one():
             time.sleep(POLL_SECONDS)

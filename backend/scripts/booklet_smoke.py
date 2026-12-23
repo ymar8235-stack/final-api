@@ -100,6 +100,21 @@ def _remote(args) -> int:
             last = stage
         if job.get("status") == "done":
             print("done:", json.dumps(job, ensure_ascii=False)[:600])
+            # The model is the single most important fact about a generated
+            # chapter: it says whether the strong model was reachable or whether
+            # the chain fell through to a lite one.
+            chapter_status, chapter_body = call("GET", f"{url}/chapter")
+            if chapter_status == 200:
+                chapter = json.loads(chapter_body)
+                print("model:", chapter.get("model") or "(not recorded)")
+                print("sections:", len(chapter.get("sections") or []),
+                      "definitions:", len(chapter.get("definitions") or []),
+                      "questions:", len(chapter.get("questions") or []))
+                if args.out:
+                    with open(args.out.replace(".pdf", ".json"), "w", encoding="utf-8") as fh:
+                        json.dump(chapter, fh, ensure_ascii=False, indent=2)
+            else:
+                print("chapter route:", chapter_status, chapter_body[:200].decode("utf-8", "replace"))
             break
         if job.get("status") == "failed":
             print("failed:", job.get("error") or "(no message)")
