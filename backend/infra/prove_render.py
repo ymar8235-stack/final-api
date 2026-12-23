@@ -45,6 +45,12 @@ def main() -> int:
 
     doc = pymupdf.open(out)
     text = "".join(page.get_text() for page in doc)
+
+    # Rasterise the page so a human (or an agent) can look at the pixels. Text
+    # extraction from an RTL PDF is not evidence of shaping: it can come back
+    # reordered even when the page is drawn correctly. The image is the evidence.
+    png = Path("/tmp/prove-render.png")
+    doc[0].get_pixmap(dpi=150).save(png)
     peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
     print(

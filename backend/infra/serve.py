@@ -28,6 +28,19 @@ def demo_page() -> FileResponse:
     return FileResponse(page, media_type="text/html; charset=utf-8")
 
 
+@app.get("/prove-render.png", include_in_schema=False)
+def prove_render() -> FileResponse:
+    """The Arabic render proof from infra/prove_render.py, for a human to look at.
+
+    Only exists after a boot with FINAL_PROVE_RENDER=1, and only until the next
+    restart. It is a diagnostic, not a product surface.
+    """
+    shot = Path("/tmp/prove-render.png")
+    if not shot.exists():
+        raise FileNotFoundError("no render proof on this instance")
+    return FileResponse(shot, media_type="image/png")
+
+
 @app.get("/demo/sample.pdf", include_in_schema=False)
 def demo_sample() -> FileResponse:
     if not SAMPLE_PDF.exists():
