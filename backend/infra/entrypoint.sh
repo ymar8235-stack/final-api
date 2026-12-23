@@ -42,5 +42,12 @@ with get_engine().begin() as conn:
         print("[entrypoint] grant failed:", exc, flush=True)
 PYEOF
 
+# The API only enqueues ingest work: POST /v1/library/documents writes a
+# content_jobs row and returns. app/jobs/ingest_worker.py is the process that
+# claims it. Without it every upload sits at status "queued" for ever, which is
+# exactly what happened on the first deploy.
+echo "[entrypoint] starting ingest worker"
+python -m app.jobs.ingest_worker &
+
 echo "[entrypoint] serving on ${PORT:-8000}"
 exec uvicorn infra.serve:app --host 0.0.0.0 --port "${PORT:-8000}" --timeout-keep-alive 75
