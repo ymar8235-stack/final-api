@@ -22,5 +22,25 @@ alembic upgrade head
 echo "[entrypoint] seeding catalogue"
 python -m scripts.seed_catalog || echo "[entrypoint] seed reported a problem; continuing"
 
+# The student-facing session does SET LOCAL role authenticated (see
+# app/core/db.py). Supabase provisions that membership; a plain Postgres does
+# not, and without it every student route fails with InsufficientPrivilege.
+echo "[entrypoint] RLS role membership"
+python - <<'PYEOF' || true
+from sqlalchemy import text
+from app.core.db import get_engine
+
+with get_engine().begin() as conn:
+    row = conn.execute(
+        text("SELECT current_user, rolsuper FROM pg_roles WHERE rolname = current_user")
+    ).first()
+    print("[entrypoint] connected as", row[0], "superuser:", row[1], flush=True)
+    try:
+        conn.execute(text("GRANT authenticated TO CURRENT_USER"))
+        print("[entrypoint] granted authenticated to", row[0], flush=True)
+    except Exception as exc:  # noqa: BLE001 - report, never block the boot
+        print("[entrypoint] grant failed:", exc, flush=True)
+PYEOF
+
 echo "[entrypoint] serving on ${PORT:-8000}"
 exec uvicorn infra.serve:app --host 0.0.0.0 --port "${PORT:-8000}" --timeout-keep-alive 75
