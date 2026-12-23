@@ -18,6 +18,15 @@ CAUSAL = ("لأن", "لان", "بسبب", "وذلك", "حتى", "كي", "يرج�
 PROCEDURE = ("يتم", "نسجل", "يسجل", "تسجل", "تقوم", "يقوم", "يجب", "وفق", "نقيد", "نضيف", "=", "تطرح")
 EXERCISE = ("المطلوب", "الحل", "مثال:")
 MIN_COVERAGE = 0.5
+AMBIGUITY_RATIO = 0.95
+# Section tiebreaker: among candidates that are effectively tied on coverage,
+# prefer the one whose section title shares a term with the question. It can never
+# refuse and never rescues a candidate a gate would reject, but it is OFF: it is a
+# no-op on the book as shipped (no section titles exist), and on reconstructed
+# titles it turned one probe from right to wrong without fixing the case it was
+# built for. See the changelog. Kept behind the flag so it can be measured the day
+# real titles land.
+SECTION_TIEBREAK = False
 
 
 def idf(idx, term):
@@ -69,6 +78,77 @@ def sentence_score(sent, qterms, intent, idf):
     if "رقم الحساب" in sent or "دائن مدين" in sent:
         score *= 0.25                       # a ledger table, not a sentence
     return score
+
+
+CODE_LABELS = ("رقم الحساب", "رقم حساب", "الحساب رقم", "رمز الحساب", "كود الحساب", "كود")
+
+
+def _names_a_code(quote, head, asked_codes=()):
+    """A code lookup is answered only by a quote that names the code.
+
+    A row of amounts is not an answer to "what is the account number", even when
+    it is a real row on a real page: the student asked for a code and the quote
+    has to carry one. This is containment, not retrieval: the same rule the rest
+    of the engine follows, applied to numbers.
+    """
+    q = quote or ""
+    if any(label in q for label in CODE_LABELS):
+        return True
+    for code in asked_codes:
+        if code and code in q:
+            return True
+    if head and any(ch.isdigit() for ch in head) and head in q:
+        return True
+    return False
+
+
+def row_quote(seg):
+    """A table row is quoted with its column names, never as bare cells."""
+    table = seg.get("table") or {}
+    header = [(h or "").strip() for h in (table.get("header") or [])]
+    cells = table.get("cells") or []
+    # A row whose table has a blank header cell (merged or missing label) is
+    # quoted as the extractor wrote it: it names the column positionally there,
+    # which is where the column is, not what the book called it.
+    if header and any(not h for h in header):
+        text = (seg.get("text") or "").strip()
+        return text if "|" in text else ""
+    if header and cells and len(header) == len(cells):
+        if all((c or "").strip() in header for c in cells):
+            return ""                      # this row *is* the header
+        parts = [f"{h}: {(c or '').strip()}" for h, c in zip(header, cells)
+                 if c and c.strip()]
+        if parts:
+            return " | ".join(parts)
+    text = (seg.get("text") or "").strip()
+    if "| |" in text and len(text.split()) < 12:      # empty cells: a layout, not a row
+        return ""
+    if looks_tabular(text) and len(text.split()) <= 4:
+        return ""
+    return text
+
+
+def focus(quote, qterms):
+    """Start the quote at the clause that names the asked term.
+
+    A block can open with the tail of the previous paragraph, or with a table of
+    numbers; the student needs the sentence that introduces the thing they asked
+    about.
+    """
+    clauses = re.split(r"\s+[\-\u2013\u2022]\s*|\.\s+|\n+", quote)
+    clauses = [c.strip() for c in clauses if c.strip()]
+    wanted = set(qterms)
+    for i, c in enumerate(clauses):
+        if set(arabic.index_terms(c)) & wanted:
+            return " ".join(clauses[i:])
+    return quote
+
+
+def looks_tabular(text):
+    toks = text.split()
+    if not toks:
+        return True
+    return sum(1 for t in toks if any(ch.isdigit() for ch in t)) / len(toks) > 0.2
 
 
 def pick_sentence(text, qterms, intent, idf):
@@ -148,7 +228,18 @@ def answer(idx, query, qterms, unresolved=(), soft=(), k=10, page_window=None,
     else:
         return _refusal("no_candidates", max(cands, key=lambda c: c["coverage"]), cands, meta, unresolved)
 
-    best = max(cands, key=lambda c: (c["coverage"], c["fused"]))
+    qt = set(qterms)
+
+    def _section_match(seg):
+        st = set(arabic.index_terms(seg.get("section_title") or ""))
+        return bool(st & qt)
+
+    def _rank_key(c):
+        return (round(c["coverage"], 2),
+                _section_match(c["seg"]) if SECTION_TIEBREAK else False,
+                c["fused"])
+
+    best = max(cands, key=_rank_key)
 
     # gate 1: a word the book never uses means the concept is not in the material
     if unresolved:
@@ -163,6 +254,19 @@ def answer(idx, query, qterms, unresolved=(), soft=(), k=10, page_window=None,
     if best["coverage"] < min_coverage:
         return _refusal("low_coverage", best, cands, meta)
 
+    # The quote has to contain the term the question is actually about, not
+    # merely share words with the question. If it does not, we have not found
+    # the answer and we say so.
+    # the head term may come from the dialect map, as long as the book itself
+    # uses it: «بيتقفل» -> «إقفال» is the subject, not my invention
+    head = rarest
+    head_hits = [c for c in cands
+                 if arabic.present(head, set(arabic.index_terms(c["seg"].get("text", "")))
+                                   | set(arabic.index_terms(c["seg"].get("heading", ""))))]
+    if not head_hits:
+        return _refusal("head_term_missing", best, cands, meta, [head])
+    cands = head_hits            # a page without the head term is not evidence
+
     # group by page: a page can carry the answer across several segments
     by_page = {}
     for c in cands:
@@ -173,6 +277,7 @@ def answer(idx, query, qterms, unresolved=(), soft=(), k=10, page_window=None,
         page_rank.append({
             "page": pg,
             "coverage": items[0]["coverage"],
+            "section": any(_section_match(c["seg"]) for c in items) if SECTION_TIEBREAK else False,
             "second": items[1]["coverage"] if len(items) > 1 else 0.0,
             "fused": max(c["fused"] for c in items),
             "items": items,
@@ -189,12 +294,27 @@ def answer(idx, query, qterms, unresolved=(), soft=(), k=10, page_window=None,
                         break
                 if pr["def_bonus"]:
                     break
-    page_rank.sort(key=lambda p: (-(p["coverage"] + p["def_bonus"]), -p["second"], -p["fused"]))
+    page_rank.sort(key=lambda p: (-round(p["coverage"] + p["def_bonus"], 2),
+                                  -p["section"], -p["second"], -p["fused"]))
+
+    # Two pages with the same evidence are not an unknown: they are two real
+    # quotes. Show both, with their locators, and let the student read.
+    two_sides = False
+    if len(page_rank) > 1:
+        first, second = page_rank[0], page_rank[1]
+        lex_first = max(c["lexical"] for c in first["items"])
+        lex_second = max(c["lexical"] for c in second["items"])
+        two_sides = (abs(second["coverage"] - first["coverage"]) < 0.02
+                     and abs(second["def_bonus"] - first["def_bonus"]) < 0.01
+                     and lex_second >= lex_first * AMBIGUITY_RATIO)
 
     pages = []
     for pr in page_rank:
-        if pages and pr["coverage"] + pr["def_bonus"] < max(min_coverage, pages[0]["coverage"] * 0.95):
-            break
+        if pages and not two_sides:
+            primary_terms = set(arabic.index_terms(pages[0]["quote"]))
+            adds = any(not arabic.present(t, primary_terms) for t in qterms)
+            if not adds or pr["coverage"] + pr["def_bonus"] < pages[0]["coverage"] - 0.02:
+                break
         best_sent, best_sc, best_seg = None, -1.0, None
         for c in pr["items"]:
             for sent in sentences(c["seg"]["text"]):
@@ -206,20 +326,59 @@ def answer(idx, query, qterms, unresolved=(), soft=(), k=10, page_window=None,
         if best_seg is None:                      # every sentence was a fragment
             best_seg = pr["items"][0]["seg"]
             best_sent = best_seg["text"]
+        if best_seg.get("kind") == "table_row":
+            rq = row_quote(best_seg)
+            if not rq:
+                continue                          # a bare header is not an answer
+            quote = trim(rq)[0]
+        else:
+            quote = trim(focus(best_sent, qterms))[0]
+        # the quote itself must carry the head term, and enough of the question to
+        # be about it - not a page that merely repeats one of the words
+        # Phrase-level containment: the question's terms must meet inside ONE
+        # clause of the quote, not be scattered across the page. «إقفال» and
+        # «الحساب» in different paragraphs is not an answer about closing an account.
+        needed = 2 if len(qterms) >= 2 else 1
+        ok = False
+        clauses = [quote] if best_seg.get("kind") == "table_row" else re.split(
+            r"\s+[\-\u2013\u2022]\s*|\.\s+|\n+|:\s*", quote)
+        for clause in clauses:
+            terms = set(arabic.index_terms(clause))
+            if not arabic.present(head, terms):
+                continue
+            if sum(1 for t in qterms if arabic.present(t, terms)) >= needed:
+                ok = True
+                break
+        if not ok:
+            continue
+        if pages and looks_tabular(quote):
+            break
         pages.append({
             "page": pr["page"],
             "page_label": best_seg.get("page_label"),
             "heading": best_seg["heading"],
-            "quote": trim(best_sent)[0],
+            "section_title": best_seg.get("section_title"),
+            "quote": quote,
             "coverage": round(pr["coverage"], 2),
         })
         if len(pages) == 2:
             break
 
+    if not pages:
+        return _refusal("head_term_missing", best, cands, meta, [head])
+
+    # A code lookup needs a row that names the code. When the extractor could
+    # not give us one (an unparsed table, or a table whose header row was
+    # missing), the honest answer is that we cannot cite the code, not a nearby
+    # paragraph that happens to share a number.
+    if prefer_table and not _names_a_code(pages[0]["quote"], head, meta.get("codes") or []):
+        return _refusal("code_lookup_without_row", best, cands, meta, [head])
+
     return {
         "status": "answered",
         "primary": pages[0],
         "supporting": pages[1] if len(pages) > 1 else None,
+        "mode": "two_sides" if (two_sides and len(pages) > 1) else "single",
         "coverage": round(best["coverage"], 2),
         "meta": meta,
     }

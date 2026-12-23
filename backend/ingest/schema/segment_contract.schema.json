@@ -63,7 +63,8 @@
                 "type": {
                   "type": "string",
                   "enum": ["figure", "table", "low_confidence_text", "numbers_dropped",
-                           "uncertain_numbers", "page_label_missing"]
+                           "uncertain_numbers", "page_label_missing",
+                           "possible_unread_figure", "empty_page"]
                 },
                 "note": {"type": "string"},
                 "bbox": {"type": ["array", "null"], "items": {"type": "number"}},
@@ -93,7 +94,7 @@
         "type": "object",
         "required": ["id", "document_id", "page", "page_label", "kind", "text",
                      "confidence", "bbox", "reading_order", "chapter", "section",
-                     "flags", "source"],
+                     "flags", "unreadable", "crop_bbox", "section_title", "section_level", "source"],
         "properties": {
           "id": {"type": "string", "pattern": "^.+:p[0-9]{4}:s[0-9]{3,}$"},
           "document_id": {"type": "string"},
@@ -129,12 +130,21 @@
           "chapter": {"type": ["string", "null"]},
           "section": {"type": ["string", "null"]},
           "heading_level": {"type": ["integer", "null"], "minimum": 1, "maximum": 6},
+          "unreadable": {"type": "boolean"},
+          "section_title": {"type": ["string", "null"]},
+          "section_level": {"type": ["integer", "null"]},
+          "has_readable_text": {"type": "boolean"},
+          "readable_chars": {"type": "integer"},
+          "unread_figures": {"type": "integer"},
+          "crop_bbox": {"type": ["array", "null"], "items": {"type": "number"}},
           "flags": {
             "type": "array",
             "items": {
               "type": "string",
               "enum": ["low_confidence", "mostly_non_arabic", "not_read",
-                       "text_reversed_repaired", "table_over_segmented"]
+                       "text_reversed_repaired", "table_over_segmented",
+                       "table_container", "table_unparsed", "header_partial",
+                       "table_title_row", "header_missing"]
             }
           },
           "table": {
@@ -142,7 +152,7 @@
             "properties": {
               "table_id": {"type": ["string", "null"]},
               "row": {"type": ["integer", "null"]},
-              "header": {"type": ["array", "null"], "items": {"type": "string"}},
+              "header": {"type": ["array", "null"], "items": {"type": ["string", "null"]}},
               "rows": {"type": ["integer", "null"], "description": "container only; null on a table_row"},
               "cols": {"type": ["integer", "null"], "description": "container only; null on a table_row"},
               "cells": {

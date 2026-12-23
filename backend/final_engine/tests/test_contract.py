@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 
-from final_engine import SCHEMA, Engine, answer  # noqa: E402
+from final_engine import SCHEMA, Engine, answer, quality  # noqa: E402
 
 _ENGINE = None
 
@@ -154,6 +154,112 @@ def test_doc_stats_reports_silent_exclusions():
         pass
     else:
         raise AssertionError("stats for an unloaded document must raise KeyError")
+
+
+def test_answer_text_has_no_meta_commentary():
+    """The answer is what the book says. No notes about quotation marks."""
+    eng = Engine.open(os.path.join(os.path.dirname(HERE), "fixtures"), ["mini"], dense=False)
+    for q in ("إيه تعريف الرصيد؟", "إيه الفرق بين ميزان المراجعة والجرد؟",
+              "لخصلي الفصل الثاني", "اعملي سؤال اختبار من الفصل الثاني"):
+        res = answer(q, "mini", None, engine=eng)
+        assert "الاقتباسات" not in res["text"], res["text"]
+        assert "كلامي أنا" not in res["text"], res["text"]
+        for line in res["text"].splitlines():
+            if "«" in line and "»" in line:
+                tail = line.rsplit("»", 1)[1]
+                assert not any("\u0621" <= ch <= "\u064a" for ch in tail), line
+
+
+def test_unreadable_book_is_not_a_refusal():
+    """A scan the engine cannot read must not be reported as 'the book does not say it'."""
+    eng = Engine.open(os.path.join(os.path.dirname(HERE), "fixtures"), ["scan"], dense=False)
+    res = answer("إيه تعريف شدة التيار الكهربي؟", "scan", None, engine=eng)
+    jsonschema.validate(res, SCHEMA)
+    assert res["status"] == "unreadable", res["status"]
+    assert res["status"] != "refused"
+    assert res["refusal"] is None and res["citations"] == []
+    assert res["unreadable"]["scope"] == "document"
+    assert res["unreadable"]["confidence"] is not None
+    assert "مش واضحة كفاية" in res["text"]
+    assert "0." not in res["text"], "no confidence figures in student-facing copy"
+
+
+def test_unreadable_page_while_the_rest_of_the_book_is_fine():
+    eng = Engine.open(os.path.join(os.path.dirname(HERE), "fixtures"), ["mixed"], dense=False)
+    bad = answer("إيه هو ميزان المراجعة؟", "mixed", None, engine=eng)
+    jsonschema.validate(bad, SCHEMA)
+    assert bad["status"] == "unreadable"
+    assert bad["unreadable"]["scope"] == "page" and bad["unreadable"]["page"] == 2
+    assert "مش هقول إن الكتاب مش فيه الإجابة" in bad["text"]
+    assert "0." not in bad["text"]
+    good = answer("إيه تعريف الحساب؟", "mixed", None, engine=eng)
+    jsonschema.validate(good, SCHEMA)
+    assert good["status"] == "answered" and good["citations"][0]["page"] == 1
+
+
+FIXTURES = os.path.join(os.path.dirname(HERE), "fixtures")
+
+
+def test_figure_is_never_evidence_whatever_its_confidence():
+    """A figure is a region that was NOT read. Confidence 1.0 on it means nothing."""
+    eng = Engine.open(FIXTURES, ["figures"], dense=False)
+    stats = eng.doc_stats("figures")
+    assert stats["excluded_figure_segments"] == 2, stats
+    res = answer("إيه هي المؤونة؟", "figures", None, engine=eng)
+    jsonschema.validate(res, SCHEMA)
+    assert res["status"] != "answered", res
+    assert all(c["page"] != 1 or "المؤونة" not in c["quote"] for c in res["citations"])
+
+
+def test_table_container_is_never_quoted():
+    eng = Engine.open(FIXTURES, ["container"], dense=False)
+    assert eng.doc_stats("container")["excluded_container_segments"] == 1
+    res = answer("إيه هو حساب الزبائن؟", "container", None, engine=eng)
+    jsonschema.validate(res, SCHEMA)
+    assert all("دائن | مدين" not in c["quote"] for c in res["citations"])
+
+
+def test_a_page_that_produced_nothing_is_not_a_clean_page():
+    eng = Engine.open(FIXTURES, ["empty"], dense=False)
+    assert eng.doc_stats("empty")["pages_empty"] == 1
+    good = answer("إيه هي الميزانية؟", "empty", None, engine=eng)
+    assert good["status"] == "answered"
+    bad = answer("إيه اللي في الصفحة التانية؟", "empty", None, engine=eng)
+    jsonschema.validate(bad, SCHEMA)
+    assert bad["status"] in {"unreadable", "refused"}
+    q = eng.docs["empty"][0].page_quality[2]
+    assert q["empty"] is True and quality.page_is_unreadable(q)
+
+
+def test_section_gate_is_off_by_default_and_fires_when_switched_on():
+    from final_engine import assistant as A
+    eng = Engine.open(FIXTURES, ["sections"], dense=False)
+    match = answer("إيه هي المؤونة؟", "sections", None, engine=eng)
+    assert match["status"] == "answered", match
+    wrong = answer("إيه هو الاهتلاك؟", "sections", None, engine=eng)
+    assert wrong["status"] == "answered", "gate must be off by default"
+    A.SECTION_GATE = True
+    try:
+        jsonschema.validate(answer("إيه هو الاهتلاك؟", "sections", None, engine=eng), SCHEMA)
+        gated = answer("إيه هو الاهتلاك؟", "sections", None, engine=eng)
+        assert gated["status"] == "refused", gated
+        assert gated["refusal"]["reason"] == "section_mismatch"
+        assert gated["citations"] == []
+        still = answer("إيه هي المؤونة؟", "sections", None, engine=eng)
+        assert still["status"] == "answered", "a matching section must not refuse"
+        unknown = answer("إيه هو الرصيد؟", "sections", None, engine=eng)
+        assert unknown["status"] == "answered", "unknown section is not evidence against"
+    finally:
+        A.SECTION_GATE = False
+
+
+def test_text_layer_confidence_never_grants_trust():
+    """A 1.0 text layer is 'no recogniser ran', so it cannot make a page good."""
+    eng = Engine.open(FIXTURES, ["figures"], dense=False)
+    q = eng.docs["figures"][0].page_quality[2]
+    assert q["method"] == "text"
+    assert q["ocr_confidence"] is None, q
+    assert quality.page_is_unreadable(q) is True, "a figure-only page has no readable text"
 
 
 def test_unknown_document_fails_loudly():

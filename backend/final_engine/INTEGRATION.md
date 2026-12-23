@@ -95,6 +95,22 @@ guess a printed number, and a wrong page number is worse than a missing one.
 When it is null, every citation reads «ص. 12 من ملف الكتاب» and the JSON says
 `"page_label": null`. No offset arithmetic happens anywhere.
 
+## Two evidence items
+
+When two pages carry the same evidence, the answer is not a refusal and not a
+coin-flip: it returns two citations, each with its own locator and quote, and the
+reply renders them as two labelled lines. `mode` in the engine result says which
+shape was used. Comparison uses the same rendering, one labelled side per quote.
+
+## What an answer looks like
+
+    ص. 19 (الفصل الثالث: الحساب): «تعريف الرصيد: هو المبلغ المتبقي في حساب ما بعد…»
+
+One locator, one verbatim quote, one line, nothing after the closing guillemet.
+The engine writes no commentary about its own quoting, no "this is the book's
+wording" note, and no summary of what it just did: the citations already carry
+that. If a caller wants a wrapper sentence, it belongs in the client, not here.
+
 ## Quality counters
 
 `Engine.doc_stats(doc_id)` returns what the engine excluded while loading, so a
@@ -110,6 +126,40 @@ student-facing quality banner does not need to re-implement any detection:
 
 These are the only silent exclusions. Every other decline is in the answer object
 (`status: refused` with `refusal.reason`, `refusal.unknown`, `refusal.nearest`).
+
+## The third state: unreadable
+
+`status` is one of `answered`, `refused`, `unreadable`. The last two are different
+statements and must never be merged in the UI:
+
+| status | what it means | what the student should do |
+|---|---|---|
+| `refused` | the material does not answer this | ask differently, or another chapter |
+| `unreadable` | the engine could not read the page or the book well enough to answer | upload a clearer copy or a photo of that page |
+
+Thresholds, and why these numbers: the ingest lane measured a real old Arabic
+lithograph at mean OCR confidence 0.355 with 32 unreadable segments across 3
+pages, and this project's clean digital accounting book at 0.99 with none. So a
+page below **0.60** mean confidence (or with **3 or more** unreadable segments) is
+not evidence, and a document below **0.55** cannot carry answers at all. Quality
+is computed per page from the per-segment `confidence` the extractor sends,
+word-weighted; a merged unit takes the minimum of its lines.
+
+Copy for the UI, verbatim from the engine:
+
+- whole book unreadable: «النسخة اللي رفعتها من الكتاب مش واضحة كفاية عندي، ومش
+  هجاوب منها. الإجابة من كتاب مش مقروء بتبقى تخمين، وأنا مش هخمن في مادتك. لو فيه
+  نسخة أوضح أو صور للصفحات، ارفعها وأنا أقراها من جديد.»
+- one page unreadable: «ص. {page} هي اللي فيها الإجابة، بس مش واضحة كفاية عندي، فمش
+  هقتبس منها. مش هقول إن الكتاب مش فيه الإجابة، لأن المشكلة في القراءة مش في
+  الكتاب. لو تقدر ترفع نسخة أوضح أو تصور الصفحة دي، هقراها وأجاوبك عليها.»
+
+No confidence figure, no segment count, no jargon in either message: the numbers
+stay in the JSON (`unreadable.confidence`, `unreadable.unreadable_segments`) for
+diagnostics, never in front of the student.
+
+`doc_stats()` carries `mean_confidence` and `pages_below_threshold` so the upload
+screen can warn before the first question is asked.
 
 ## Refusal reasons
 

@@ -477,7 +477,7 @@ class PaddleEngine:
             if any(self._overlap(n["bbox"], it["bbox"]) > 0.5 and re.search(r"\d", it["text"]) for it in items):
                 continue  # already carried by a PaddleOCR box
             if not self.fill_numeric_holes:
-                dropped.append({"text": n["text"], "bbox": n["bbox"]})
+                dropped.append(n["text"])
                 continue
             if self.number_mode == "margin_gap":
                 target = self._margin_target(n, lines)
@@ -496,7 +496,7 @@ class PaddleEngine:
             else:
                 target = self._gap_target(n, lines)
             if target is None:
-                dropped.append({"text": n["text"], "bbox": n["bbox"]})
+                dropped.append(n["text"])
                 continue
             line = target
             line.words.append((n["text"], n["conf"], n["bbox"]))
@@ -554,9 +554,8 @@ class PaddleEngine:
                 "type": "numbers_dropped",
                 "count": len(self.numbers_dropped),
                 "note": "numbers detected on this page but not placed in any segment: "
-                        + ", ".join(d["text"] for d in self.numbers_dropped[:10]),
-                "numbers": [d["text"] for d in self.numbers_dropped[:20]],
-                "items": self.numbers_dropped[:20],
+                        + ", ".join(self.numbers_dropped[:10]),
+                "numbers": self.numbers_dropped[:20],
             })
         return PageOut(page=page.number + 1, method="ocr", width=page.rect.width,
                        height=page.rect.height, segs=segs, gaps=gaps,

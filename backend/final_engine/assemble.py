@@ -20,6 +20,8 @@ code-lookup question wants to quote, and merging rows would destroy it.
 from collections import Counter, OrderedDict
 
 TABLE_KINDS = {"table", "table_row"}
+NON_EVIDENCE_KINDS = {"figure", "figure_caption", "table", "table_container"}
+NON_EVIDENCE_FLAGS = {"table_container", "table_unparsed", "not_read", "low_confidence"}
 
 
 def drop_reversed(segments):
@@ -57,12 +59,20 @@ def _unit(buf, index):
     for b in buf:
         if b.get("heading"):
             heading = b["heading"]
+    section = ""
+    for b in buf:
+        if b.get("section_title"):
+            section = b["section_title"]
+    confs = [b.get("confidence") for b in buf if b.get("confidence") is not None]
     base = dict(buf[0])
+    if confs:
+        base["confidence"] = min(confs)          # conservative: the weakest line decides
     base.update({
         "id": f"{buf[0]['id']}~u{index}",
         "text": text,
         "n_words": len(text.split()),
         "heading": heading,
+        "section_title": section or None,
         "kind": "paragraph" if len(buf) > 1 else buf[0].get("kind", "paragraph"),
         "source_ids": [b["id"] for b in buf],
     })
@@ -204,7 +214,15 @@ def _merge_tiny(page_units, min_words):
 
 
 def build(segments, target_words=80, max_words=140):
-    """Pick the best available strategy for this document."""
+    """Pick the best available strategy for this document.
+
+    Figures and table containers are dropped first: a figure is a region the
+    extractor did not read, and a container is a table's frame rather than a row
+    of it. Neither can be quoted as evidence, whatever their confidence says.
+    """
+    segments = [s for s in segments
+                if s.get("kind") not in NON_EVIDENCE_KINDS
+                and not (set(s.get("flags") or []) & NON_EVIDENCE_FLAGS)]
     if has_blocks(segments):
         blocks = assemble_by_block(segments, target_words=target_words, max_words=max_words)
         return merge_blocks(blocks, target_words=target_words, max_words=max_words)

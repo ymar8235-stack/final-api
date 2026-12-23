@@ -10,5 +10,5 @@ See INTEGRATION.md for the contract and the known defects.
 from .api import IngestError, ingest_file
 from .structure import SCHEMA_VERSION
 
-__version__ = "0.1.4"
+__version__ = "0.1.10"
 __all__ = ["ingest_file", "IngestError", "SCHEMA_VERSION", "__version__"]

@@ -236,6 +236,23 @@ def ask(
             message=result.get("text"),
         )
 
+    # The third state carries its own object: what could not be read, and how
+    # badly. Dropping it would leave the client with a status it cannot explain.
+    unreadable_out = None
+    if (raw_unreadable := result.get("unreadable")) is not None:
+        unreadable_out = UnreadableOut(
+            scope=raw_unreadable.get("scope") or "document",
+            page=raw_unreadable.get("page"),
+            page_label=raw_unreadable.get("page_label"),
+            confidence=raw_unreadable.get("confidence"),
+            unreadable_segments=int(raw_unreadable.get("unreadable_segments") or 0),
+            nearest=[
+                _page_ref(document, int(p["page"]), p.get("page_label"))
+                for p in (raw_unreadable.get("nearest") or [])
+                if isinstance(p.get("page"), int)
+            ],
+        )
+
     return AnswerOut(
         conversation_id=conversation.id,
         status=result["status"],
@@ -245,6 +262,7 @@ def ask(
         binding=result.get("binding"),
         followup=result.get("followup"),
         refusal=refusal_out,
+        unreadable=unreadable_out,
         page_rule=page_rule,
         document=_page_ref(
             document,

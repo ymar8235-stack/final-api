@@ -24,10 +24,32 @@ TABLE_KINDS = {"table"}
 MAX_TABLE_COLS = 12
 
 
-def _looks_like_header(row: list[str]) -> bool:
-    if not row:
+def _looks_like_header(row: list[str], body: list[list[str]] | None = None) -> bool:
+    """Decide whether a table's first row is its column-header row.
+
+    Two general signals, no book-specific tuning: header cells are short labels
+    (few words, no sentence-final punctuation), and they are shorter than the
+    body cells they label. A boxed block of prose or a numbered list that the
+    detector called a table fails both, which is the point: calling a prose
+    sentence a column name is worse than admitting we found no header.
+    """
+    cells = [c.strip() for c in row if c and c.strip()]
+    if len(cells) < 2:
         return False
-    return all(len(c) < 45 for c in row) and not any(re.search(r"[0-9\u0660-\u0669]", c) for c in row)
+    if any(len(c) > 40 or len(c.split()) > 5 for c in cells):
+        return False
+    # a trailing full stop or comma means a sentence, not a label. A question mark
+    # or colon is allowed: "تيار أم غير تيار؟" and "بند:" are real Arabic headers.
+    if any(re.search(r"[.،؛!]$", c) for c in cells):
+        return False
+    if body:
+        lens = [len(c.split()) for r in body for c in r if c and c.strip()]
+        if lens:
+            body_mean = sum(lens) / len(lens)
+            head_mean = sum(len(c.split()) for c in cells) / len(cells)
+            if body_mean >= 6 and head_mean > 0.75 * body_mean:
+                return False
+    return True
 
 
 def _expand_tables(segs: list[Seg], page_no: int) -> list[Seg]:
@@ -57,32 +79,97 @@ def _expand_tables(segs: list[Seg], page_no: int) -> list[Seg]:
                 flags=["table_over_segmented"],
             ))
             continue
-        header = cells[0] if _looks_like_header(cells[0]) else None
-        body = cells[1:] if header else cells
+        header = cells[0] if _looks_like_header(cells[0], cells[1:]) else None
+        title = None
+        if header is None and len(cells) > 2:
+            # a single short cell above a tabular body is a caption, not a column
+            # header ("الخصم أو االئتمان؟" over a two-column exercise). The rows are
+            # recoverable only if the caption travels with every one of them.
+            first = [c.strip() for c in cells[0] if c.strip()]
+            if (len(first) == 1 and len(first[0]) <= 60
+                    and len(first[0].split()) <= 6 and not first[0].endswith(".")):
+                title = first[0]
+        if title:
+            body = cells[1:]
+            names = [f"العمود {i + 1}" for i in range(cols)]
+            out.append(Seg(
+                "table",
+                "\n".join(" | ".join(c.strip() for c in r if c.strip()) for r in body),
+                s.bbox, s.confidence,
+                meta={"table_id": table_id, "rows": len(cells), "cols": cols,
+                      "cells": cells, "header": None, "title": title,
+                      "caption_only": True, "parsed": False,
+                      "note": "no column-header row; the first row is a caption, so "
+                              "every row carries the caption and positional column names"},
+                flags=["table_title_row"],
+            ))
+            for i, row in enumerate(body):
+                if not any(c.strip() for c in row):
+                    continue
+                pairs = [f"{n}: {v.strip()}" for n, v in zip(names, row) if v.strip()]
+                if not pairs:
+                    continue
+                out.append(Seg(
+                    "table_row", f"{title} | " + " | ".join(pairs), s.bbox, s.confidence,
+                    meta={"table_id": table_id, "row": i + 1, "header": None,
+                          "header_partial": True, "title": title,
+                          "caption_only": True, "parsed": False,
+                          "cells": [c.strip() for c in row]},
+                    flags=["header_missing"],
+                ))
+            continue
+        if header is None:
+            # No column names means a row cannot be quoted as an answer, so no row
+            # is emitted at all: the region stays as one coarse, unparsed table and
+            # the engine is told not to quote rows from it.
+            out.append(Seg(
+                "table",
+                "\n".join(" | ".join(c.strip() for c in r if c.strip()) for r in cells),
+                s.bbox,
+                s.confidence,
+                meta={"table_id": table_id, "rows": len(cells), "cols": cols,
+                      "cells": cells, "header": None, "parsed": False, "coarse": True,
+                      "note": "no column-header row found: rows are not emitted because "
+                              "a row without its column names is not quotable"},
+                flags=["table_unparsed"],
+            ))
+            continue
+        body = cells[1:]
+        unnamed = [i for i, c in enumerate(header) if not c.strip()]
+        header_partial = bool(unnamed)
+        # a blank header cell is a merged or missing label. The value underneath it
+        # still needs a name to be quotable, so it gets a positional one, flagged:
+        # "العمود 4" says where it is, never what the book called it.
+        header_names = [c.strip() if c.strip() else f"العمود {i + 1}"
+                        for i, c in enumerate(header)]
         boxes = s.meta.get("row_boxes") or []
         out.append(Seg(
             "table",
-            s.text,
+            "\n".join(" | ".join(c.strip() for c in r if c.strip()) for r in body),
             s.bbox,
             s.confidence,
             meta={"table_id": table_id, "rows": len(cells),
                   "cols": max(len(r) for r in cells), "cells": cells,
-                  "header": header, "parsed": s.meta.get("parsed", False)},
+                  "header": [c.strip() or None for c in header],
+                  "header_partial": header_partial,
+                  "header_cells_unnamed": unnamed,
+                  "parsed": s.meta.get("parsed", False)},
+            flags=["table_container"],
         ))
         for i, row in enumerate(body):
             if not any(c.strip() for c in row):
                 continue
-            if header:
-                pairs = [f"{h.strip()}: {v.strip()}" if h.strip() else v.strip()
-                         for h, v in zip(header, row)]
-            else:
-                pairs = [c.strip() for c in row]
+            pairs = [f"{h}: {v.strip()}" for h, v in zip(header_names, row) if v.strip()]
             text = " | ".join(p for p in pairs if p)
-            bbox = boxes[i + (1 if header else 0)] if boxes and len(boxes) > i + (1 if header else 0) else s.bbox
+            bbox = boxes[i + 1] if boxes and len(boxes) > i + 1 else s.bbox
             out.append(Seg(
                 "table_row", text, bbox, s.confidence,
-                meta={"table_id": table_id, "row": i + 1, "header": header,
+                meta={"table_id": table_id, "row": i + 1,
+                      "header": [c.strip() or None for c in header],
+                      "header_partial": header_partial,
+                      "header_cells_unnamed": unnamed,
                       "cells": [c.strip() for c in row], "parsed": s.meta.get("parsed", False)},
+                flags=["header_partial"] if header_partial else [],
             ))
     return out
 
@@ -152,6 +239,8 @@ def build_document(doc_id: str, meta: dict, pages: list[PageOut]) -> dict:
     segments = []
     page_meta = []
     chapter = section = None
+    section_title = None
+    section_level = None
     for po in pages:
         _repair_reversed_page(po)
         segs = _expand_tables(_merge_paragraphs(po.segs), po.page)
@@ -163,6 +252,9 @@ def build_document(doc_id: str, meta: dict, pages: list[PageOut]) -> dict:
                     section = s.text
             if s.kind in {"header", "footer", "page_number"}:
                 continue
+            if s.meta.get("title_candidate"):
+                section_title = s.meta.get("title_text") or s.text
+                section_level = s.meta.get("title_level")
             flags = list(s.flags)
             if s.confidence < 0.6:
                 flags.append("low_confidence")
@@ -177,32 +269,42 @@ def build_document(doc_id: str, meta: dict, pages: list[PageOut]) -> dict:
                 "text": s.text,
                 "confidence": round(float(s.confidence), 3),
                 "bbox": [round(float(v), 1) for v in s.bbox] if s.bbox else None,
-                # the field a client cuts a crop from; same numbers, obvious name
+                # same box under the name the citation cropper reads; one space,
+                # one value, so a client can never crop from a different one
                 "crop_bbox": [round(float(v), 1) for v in s.bbox] if s.bbox else None,
                 "reading_order": i,
                 "block_id": (f"p{po.page:04d}b{s.meta['block']}" if s.meta.get("block") else None),
                 "chapter": chapter,
                 "section": section,
+                # typographic section, carried forward from the last title found;
+                # null means no title was found above this segment, never "use the
+                # chapter instead"
+                "section_title": section_title,
+                "section_level": section_level,
                 "flags": sorted(set(flags)),
+                # one boolean for "we have no text for this region", so a consumer
+                # does not have to join kind + flags + gaps to notice
+                "unreadable": (s.kind in {"unreadable", "figure"} or "not_read" in flags),
                 "source": {"method": po.method, **{k: v for k, v in s.meta.items() if k != "cells"}},
             }
             if s.level:
                 seg["heading_level"] = s.level
             if "cells" in s.meta:
-                is_row = s.kind == "table_row"
                 seg["table"] = {"table_id": s.meta.get("table_id"),
-                                "rows": s.meta.get("rows") if not is_row else None,
-                                "cols": s.meta.get("cols") if not is_row else None,
-                                # a row carries its own flat list of cell values; the
-                                # container carries the whole matrix
-                                "cells": s.meta["cells"] if not is_row else list(s.meta["cells"]),
-                                "parsed": s.meta.get("parsed", False),
+                                "rows": s.meta.get("rows"), "cols": s.meta.get("cols"),
+                                "cells": s.meta["cells"], "parsed": s.meta.get("parsed", False),
                                 "header": s.meta.get("header"),
+                                "title": s.meta.get("title"),
+                                "caption_only": bool(s.meta.get("caption_only")),
                                 "row": s.meta.get("row"),
                                 "coarse": bool(s.meta.get("coarse"))}
             segments.append(seg)
 
         confs = [s.confidence for s in segs if s.kind not in {"figure"}]
+        readable_segs = [x for x in segs
+                         if x.kind not in {"figure", "unreadable"} and (x.text or "").strip()]
+        readable_chars = sum(len(x.text.strip()) for x in readable_segs)
+        unread_segs = [x for x in segs if x.kind in {"figure", "unreadable"}]
         page_meta.append({
             "page": po.page,
             "page_label": po.page_label,
@@ -213,6 +315,19 @@ def build_document(doc_id: str, meta: dict, pages: list[PageOut]) -> dict:
             "height_px": po.height_px,
             "segments": len(segs),
             "mean_confidence": round(sum(confs) / len(confs), 3) if confs else None,
+            # A page is unreadable when its TEXT is unusable, never because it also
+            # holds a figure nobody read: "there is a figure we did not read" and
+            # "I could not read this page" are different facts and a student must
+            # never hear the second when the first is true. Floor: 20 characters,
+            # about three words, is the least that can answer anything.
+            "has_readable_text": bool(readable_segs),
+            "readable_chars": readable_chars,
+            # something on this page we did not read, counted separately from the
+            # page's readability: a figure segment, or a drawing region with no text
+            "unread_figures": (len(unread_segs)
+                               + sum(1 for g in po.gaps
+                                     if g.get("type") == "possible_unread_figure")),
+            "unreadable": (readable_chars < 20) or any(g.get("type") == "empty_page" for g in po.gaps),
             "gaps": [_gap(g) for g in po.gaps],
             **{k: v for k, v in po.meta.items() if k not in {"numeric_repairs"}},
         })
@@ -237,7 +352,18 @@ def build_document(doc_id: str, meta: dict, pages: list[PageOut]) -> dict:
         "figures_not_read": kinds.get("figure", 0),
         "tables_parsed": sum(1 for s in segments if s["kind"] == "table" and s.get("table", {}).get("parsed")),
         "tables_unparsed": sum(1 for s in segments if s["kind"] == "table" and not s.get("table", {}).get("parsed")),
+        "body_size_pt": (pages[0].meta.get("body_size") if pages else None),
+        "section_titles": sum(1 for s in segments
+                              if s["source"].get("title_candidate")),
+        "segments_without_section": sum(1 for s in segments if s.get("section_title") is None),
+        "tables_caption_only": sum(1 for s in segments
+                                   if s["kind"] == "table" and s.get("table", {}).get("caption_only")),
+        "rows_without_real_header": sum(1 for s in segments
+                                        if s["kind"] == "table_row" and "header_missing" in s["flags"]),
+        "unreadable_segments_boolean": sum(1 for s in segments if s.get("unreadable")),
         "pages_with_gaps": sum(1 for p in page_meta if p["gaps"]),
+        "pages_with_unread_vector_figures": sum(
+            1 for p in pages if any(g.get("type") == "possible_unread_figure" for g in p.gaps)),
         "pages_without_page_label": sum(1 for p in page_meta if not p["page_label"]),
         "numbers_dropped_warning": (
             "numbers were detected on the page but not placed in any segment; "

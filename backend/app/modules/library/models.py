@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     ARRAY,
@@ -26,6 +27,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     Numeric,
     SmallInteger,
     String,
@@ -175,6 +177,12 @@ class DocumentPage(Base):
     # purpose: it is a convenience, never the identity of the page.
     page_label: Mapped[str | None] = mapped_column(Text)
     method: Mapped[str | None] = mapped_column(String(10))
+    # Page geometry in PDF points, which is the coordinate space every crop
+    # rectangle in this system uses. These columns already existed from the
+    # ingest-contract migration; this model just names them so the API can serve
+    # them. Nullable: a page without geometry is still a page.
+    width_pt: Mapped[Decimal | None] = mapped_column(Numeric(8, 2))
+    height_pt: Mapped[Decimal | None] = mapped_column(Numeric(8, 2))
     raw_text: Mapped[str | None] = mapped_column(Text)
     char_count: Mapped[int | None] = mapped_column(Integer)
     is_scanned: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
@@ -313,6 +321,25 @@ class ContentJob(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class BlobBytes(Base):
+    """The uploaded file's bytes, keyed by sha256.
+
+    This is the production store. A free host wipes its disk on every deploy and
+    every wake from idle, so bytes on disk are a cache, not a record: only the
+    database survives. `storage.materialize` writes them back to a local cache
+    file because the ingest package takes paths.
+    """
+
+    __tablename__ = "blob_bytes"
+
+    sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

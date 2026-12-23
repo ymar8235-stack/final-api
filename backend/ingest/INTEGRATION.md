@@ -129,6 +129,64 @@ Page-level `gaps[]` carry the same information with a bbox and a human-readable 
 * `text_reversed_repaired` - the page came from a visual-order Arabic text layer (glyphs
   stored right to left), and the line was rebuilt. These segments are repaired text, not
   the layer's literal content; `source.reversal_repaired` is true on them.
+* `table_container` - a `table` segment holding a whole table. It is the container, not a
+  row: never quote it as an answer, quote its `table_row` segments.
+* `table_unparsed` - a detected table region with no column-header row. It is emitted as
+  one coarse segment and produces **no** rows, because a row without its column names
+  reads as a bare value. Do not quote from it; `table.parsed` is false.
+* `header_partial` - this row's table had at least one blank header cell (a merged or
+  missing label). The value under it is named positionally in the row text
+  (`العمود 3: ...`), which says where the column is, never what the book called it.
+  `table.header_cells_unnamed` lists the column indexes.
+
+## Coordinate space (v0.1.5)
+
+Every `bbox` in this contract - segments, gaps, `uncertain_numbers` items - is in **PDF
+points**, origin top-left, measured against the page's own box:
+
+* `pages[].width_pt` / `height_pt` - the page size in points. Every bbox satisfies
+  `0 <= x <= width_pt` and `0 <= y <= height_pt`.
+* `pages[].width_px` / `height_px` - the raster size the OCR engine actually worked on
+  (null on pages with a text layer). It is usually much larger: a 300 dpi A4 page is
+  2480 x 3508 px against 595 x 842 pt.
+* The engines convert once, at the boundary, by `width_pt / width_px` and
+  `height_pt / height_px`. If you crop from the page image you must scale a point box
+  back up by `width_px / width_pt`; if you draw an overlay on the PDF, use the point box
+  as it is. `tests/test_contract.py::test_ocr_bbox_in_page_points` fails the build if a
+  box ever leaves the point bounds.
+
+## Confidence is present everywhere, but 1.0 does not mean certain
+
+`confidence` is a float in `[0, 1]` on **every** segment on **every** path - it is never
+absent and never null. What it means depends on the path, and the difference matters:
+
+| path | value | meaning |
+|---|---|---|
+| PDF text layer (`method: "text"`) | `1.0` | no recogniser ran. The text is the file's own, not a reading. It says nothing about the *content* being right (a bad text layer is still 1.0). |
+| OCR, Tesseract (`method: "ocr"`) | mean word confidence | a real reading confidence, 0.0-1.0. |
+| OCR, PaddleOCR | mean line confidence | same, from a different engine. |
+| tables / rows | source confidence (`0.9` from the text layer) | the table was read from the layer, not recognised. |
+| office (DOCX/PPTX) | `1.0` | structural, not a reading. |
+| `figure` segments | `1.0` | the segment is a *region we did not read*; its confidence is not a reading either. `quality.figures_not_read` counts them, and `unreadable` is the kind to use for text we tried and failed to read. |
+
+So: always present, not always informative. Threshold on `confidence` **and**
+`pages[].method`, or you will treat every text-layer page as a perfect read.
+
+## `unreadable`: page and segment mean different things
+
+* **Segment** `unreadable: true` - this region has no text: a `figure`, an `unreadable`
+  block, or a region flagged `not_read`. Never quote it. This is the flag to gate on.
+* **Page** `unreadable: true` - the page's *text* is unusable: fewer than 20 characters
+  of readable text (about three words) or an `empty_page` gap. Only then may you tell a
+  student "I could not read this page".
+* **Page** `unread_figures` - how many things on the page we did not read (figure
+  segments plus drawing regions with no text). This is the flag for "there is a figure
+  on this page we did not read". It does **not** make the page unreadable.
+* **Page** `has_readable_text` / `readable_chars` - whether there is usable text, and how
+  much. Use these with `unread_figures` so the UI can say the true thing instead of
+  refusing the page.
+
+"Not in the book" and "I could not read it" must never be swapped, in either direction.
 
 ## Known defects (do not assume these are fixed)
 

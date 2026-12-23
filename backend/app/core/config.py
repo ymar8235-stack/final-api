@@ -27,9 +27,25 @@ class Settings(BaseSettings):
     api_prefix: str = "/v1"
 
     # Object storage. "local" keeps files on disk until a bucket is wired.
+    # "local" writes to the container filesystem, which is fine on a laptop and
+    # wrong on a free host: the disk is wiped on every deploy and every wake from
+    # idle, so an uploaded book disappears while its database row survives.
+    # "supabase" keeps the bytes in Supabase Storage, which is free and durable.
     storage_backend: str = "local"
     storage_local_root: str = "/tmp/final-files"
     max_upload_bytes: int = 40 * 1024 * 1024  # 40MB; a scanned textbook is 20-40MB
+
+    # Supabase Storage, used when storage_backend == "supabase". The service key
+    # bypasses row-level security on Storage, so it lives only in the server's
+    # environment and never in the client.
+    supabase_url: str = ""
+    supabase_service_key: str = ""
+    supabase_bucket: str = "final"
+
+    # The try-it page is a real client, not a bypass, but it is not a product
+    # surface either: it lets anyone who reaches it create an account and upload
+    # a file. Off by default, and turned on deliberately for a demo deployment.
+    demo_page_enabled: bool = False
 
     # Ingest. "auto" picks PaddleOCR when installed, else Tesseract.
     ingest_engine: str = "auto"

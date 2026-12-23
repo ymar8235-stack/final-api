@@ -1,5 +1,192 @@
 # Changelog
 
+## 0.3.4 — wider measurement, and where the phrase gate got to
+
+- Phrase-level containment added: the question's head word and at least one other
+  question word must meet inside ONE clause of the quote, not be scattered across
+  the page.
+- Comparison header no longer explains itself.
+- A second probe set was written to stop tuning against one list: 40 questions
+  across chapters, 28 answerable and 12 that must not be answered (fiqh, insurance,
+  IFRS 17, management accounting, physics, chemistry, history, SWOT).
+
+Measured on the accounting book, ingest 0.1.4 segments, dense off:
+
+| set | result |
+|---|---|
+| 24 colloquial probes | refused 1 (4%), right 23 (96%), wrong 0 |
+| 40-question set, 28 answerable | refused 2 (7%), right 26 (93%), wrong 0 |
+| 40-question set, 12 must-refuse | 10 correctly not answered, 2 answered |
+
+The two that should have refused and did not:
+- «إيه هي المشتقات المالية؟» -> p96
+- «إيه هي التكاليف المعيارية في المحاسبة الإدارية؟» -> p143, p3
+
+Both are the same class as «إزاي بيتقفل الحساب في آخر السنة؟»: the words exist on a
+page, the meaning is elsewhere. Phrase containment narrowed the gap; it did not
+close it. Two attempts that did not survive measurement and were reverted: making
+every dialect-mapped word a required term (refusals 4% -> 29%, (b) still answered),
+and requiring the head word exactly rather than fuzzily (same answer, more
+refusals). Shipping the measured configuration instead of an unproven one.
+
+
+## 0.3.3 — small fixes, one honest gap
+
+- The comparison header no longer explains itself: «الكتاب بيقول إيه عن كل ناحية:»
+  instead of the parenthesis about not editorialising. The locators prove it.
+- Dialect verbs that map to a word the book actually uses («بيتقفل» -> «إقفال»)
+  are now required terms, not soft ones, so a question about closing an account
+  cannot be answered by a page that never mentions closing.
+- Numbers unchanged from 0.3.2: probes refused 1, right 23, wrong 0; eval hit@1
+  7/8, refusals 2/2.
+
+**Still open, and it is the one that matters:** «إزاي بيتقفل الحساب في آخر السنة؟»
+answers with two quotes from pages 134 and 104 (provisions and accruals), neither
+of which says how an account is closed. The containment rule is lexical and
+cannot tell "تسويات" from "إقفال"; a student would be misled. Next step is a
+phrase-level requirement (the subject phrase must appear in the quote) rather
+than the single head word.
+
+
+## 0.3.2 — two pages are evidence, not doubt
+
+`ambiguous` was a refusal, and it was the wrong call: two pages with the same
+coverage are two real quotes, and showing both with their locators is the thing
+this product does better than a search engine.
+
+- When the best and second page carry the same evidence, the answer now returns
+  **two evidence items**, each with its own locator and quote, rendered as two
+  labelled lines. Each quote passes the same containment rule independently; if
+  the second fails, the answer drops to one quote and answers normally.
+- Comparison is built on the same rendering: each side is retrieved and quoted on
+  its own, labelled with the side it belongs to, and a side with no clear text is
+  named as such instead of being padded.
+- `mode: "two_sides" | "single"` is reported in the engine's internal result so
+  the reply can be rendered without guessing.
+
+Measured on the accounting book, ingest 0.1.4 segments, dense off:
+
+| version | probes (24) | eval (8 + 2 refusals) |
+|---|---|---|
+| 0.3.0 | refused 1, right 23, wrong 0 | hit@1 8/8, refusals 2/2 |
+| 0.3.1 | refused 9, right 15, wrong 0 | hit@1 6/8, refusals 2/2 |
+| 0.3.2 | refused 1, right 23, wrong 0 | hit@1 7/8, refusals 2/2 |
+
+So the two-evidence change bought back 8 of the 9 refusals that precision-first
+cost, and kept zero wrong answers. The one eval miss is an ambiguity case now
+answered with two quotes instead of one, which the eval counts as a different
+first page.
+
+Arabic normalisation was verified, not added: «احصاء» matches «الإحصاء»,
+«اهتلاك» matches «الإهتلاك», «ميزانيه» matches «الميزانية», «قيد المزدوج»
+matches «القيد المزدوج» - diacritics and tatweel stripped, alef forms unified,
+ى/ي unified, ta-marbuta unified, article stripped before comparison.
+
+Known, not fixed: a comparison whose two sides live in the same table («المدين»
+vs «الدائن») still quotes table layout text, because the row has no header to
+carry. That is the files-lane header defect showing through, not a composition
+choice.
+
+
+## 0.3.1 — precision first
+
+A confident quote about the wrong thing is worse than a refusal: the student
+cannot tell it from a right one. This version makes the engine refuse rather than
+guess, and pays for it in recall, measured.
+
+- **The quote must carry the question, not just the page.** The chosen quote has
+  to contain the question's rarest content word, and at least two of the
+  question's content words when the question has two or more. A page that merely
+  repeats one word no longer answers.
+- **A tie is not an answer.** If the second-best page has the same coverage, the
+  same definitional advantage and a lexical score within 95% of the best, the
+  engine refuses with `ambiguous`.
+- **Table rows carry their header.** A row is quoted as «column: value | column:
+  value» from the row's own header, and a row that is only a header is never
+  quoted at all.
+- Source-reference words («الكتاب», «بيقولها», «عندك») are no longer treated as
+  subject words; they were winning the head-term slot and sending the gate after
+  the wrong thing.
+
+Measured on the accounting book, ingest 0.1.4 segments, dense off:
+
+| version | probes (24) | eval (8 + 2 refusals) |
+|---|---|---|
+| 0.3.0 | refused 1, right 23, wrong 0 | hit@1 8/8, refusals 2/2 |
+| 0.3.1 | refused 9, right 15, wrong 0 | hit@1 6/8, refusals 2/2 |
+
+That is the trade: 4% refused -> 38% refused, and still zero wrong answers. The
+two eval misses are ambiguity refusals, not wrong pages.
+
+**Unreadable copy rewritten** in words, with no confidence figures, no segment
+counts and no jargon: a student should hear "this scan is too poor to read", not a
+machine reporting 0.35.
+
+
+## 0.3.0 — the third state: "I could not read this"
+
+Until now the engine had two outcomes: an answer with citations, or a refusal
+meaning "the book does not say this". A student whose book is a poor scan got the
+second, concluded the app was wrong about their own book, and stopped trusting the
+answers it gets right. That is now a separate state.
+
+- `status: "unreadable"`, with an `unreadable` block (`scope: document | page`,
+  `page`, `page_label`, `confidence`, `unreadable_segments`, `nearest`). It is
+  never reported as `refused`, and the schema enforces the difference: refused
+  carries a `refusal` object and no `unreadable`; unreadable carries an
+  `unreadable` object and no `refusal`.
+- Thresholds, from the ingest lane's own measurements (a real lithograph at mean
+  OCR confidence 0.355 with 32 unreadable segments in 3 pages; a clean digital
+  book at 0.99): a page below **0.60** mean confidence, or with **3+** unreadable
+  segments, is not evidence; a document below **0.55** cannot carry answers at
+  all. Between 0.60 and the document threshold, answers are given normally.
+- Per-page quality comes from the `confidence` and `flags` the extractor already
+  sends per segment, word-weighted per page; a merged evidence unit takes the
+  **minimum** confidence of its lines, so one bad line cannot hide behind good
+  neighbours.
+- A refusal whose nearest pages are unreadable is converted into the unreadable
+  state: the honest statement there is "I could not read it", not "it is not in
+  your book".
+- `Engine.doc_stats()` now also reports `mean_confidence` and
+  `pages_below_threshold`, so the upload screen can warn before the first
+  question.
+
+Copy, in Egyptian Arabic, is in the package (assistant.py) and in INTEGRATION.md
+for the UI lane. It names the page and the reading confidence, says what the
+engine will not do (quote it, or claim the book lacks the answer), and asks for a
+clearer copy.
+
+
+## 0.2.3 — the answer is the answer
+
+A student-visible answer ended with a note about the answer's own quotation
+marks: «(الاقتباسات من الكتاب نفسه؛ الكلام اللي برّا الأقواس كلامي أنا.)». It read
+like a debug line that leaked into the product, and the citation tiles already
+say where each quote came from.
+
+- Every meta line removed from the composed answer: the quotation-marks note, the
+  "this is the book's wording" note, the "continuing the same topic" note, and the
+  closing notes on summary, compare and plan replies. What remains in an answer
+  is the locator, the quote, and - for a quiz - the instruction to the student.
+- Quote boundaries made explicit: locator and quote sit on one line as
+  «ص. 19 (الفصل الثالث): «…»», and nothing is appended after the closing
+  guillemet on that line.
+- A quote now starts where the asked term is introduced, instead of inheriting the
+  tail of the previous paragraph («تعريف الرصيد: هو المبلغ المتبقي…» rather than
+  «تكون في والعكس بالنسبة للصنف السابع…»).
+- A second page is cited only when it carries a term the first page's quote does
+  not, and never when that quote is a table of numbers.
+- Locator no longer repeats itself: «ص. 19» instead of «ص. 19 من الكتاب (صفحة
+  الملف 19)». A document id is never shown to a student as the book's name.
+- The two remaining strings carrying a shadda («جرّب», «برّه») were rewritten
+  without it: ر + shadda renders as a dot cluster at small sizes and was read as
+  «بزّا». Not corruption in the source - the codepoints were ر U+0631 + shadda
+  U+0651 - but it reads as a typo, so it is gone.
+
+No change to retrieval, gates or the answer schema. Numbers after the change:
+probes refused 1, right 23, wrong 0; eval hit@1 8/8, refusals 2/2.
+
+
 ## 0.2.2 — say what was dropped
 
 The engine excluded things silently, which meant the backend could not tell a

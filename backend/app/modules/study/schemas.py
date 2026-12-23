@@ -52,17 +52,42 @@ class AskRequest(BaseModel):
     conversation_id: uuid.UUID | None = None
 
 
+class UnreadableOut(BaseModel):
+    """We could not read the page, which is not the same as "not in the book".
+
+    The distinction is the most important one in the product: a refusal says the
+    material does not answer the question, this says we failed to read it. Telling
+    a student the first when the truth is the second is how they stop trusting the
+    answers that are right.
+    """
+
+    scope: str = Field(description="document or page")
+    page: int | None = None
+    page_label: str | None = None
+    confidence: float | None = None
+    unreadable_segments: int = 0
+    nearest: list[PageRef] = []
+
+
 class AnswerOut(BaseModel):
-    """A refusal is this same shape with status='refused'. Never an error."""
+    """Three states, mutually exclusive, and the client must never confuse them.
+
+    answered: every claim carries a page and a verbatim quote.
+    refused: the book does not contain the answer.
+    unreadable: the page could not be read, so we do not know what it contains.
+    """
 
     conversation_id: uuid.UUID
-    status: str = Field(description="'answered' or 'refused'. Branch on this, not on text.")
+    status: str = Field(
+        description="'answered', 'refused' or 'unreadable'. Branch on this, not on text."
+    )
     intent: str
     message: str
     citations: list[CitationOut] = []
     binding: dict[str, Any] | None = None
     followup: Any = None
     refusal: RefusalOut | None = None
+    unreadable: UnreadableOut | None = None
     page_rule: str = Field(description="printed_label | file_page | mixed")
     document: PageRef | None = None
     session_state: dict[str, Any]

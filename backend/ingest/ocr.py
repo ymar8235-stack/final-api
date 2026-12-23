@@ -390,8 +390,16 @@ class TesseractEngine:
             segs.append(Seg(kind, t, l.bbox, l.conf, meta={"line_height": round(l.height, 1)}))
 
         all_segs = segs + table_segs + fig_segs
+        # every bbox leaves this engine in PDF points, never raster pixels
+        px_per_pt = self.dpi / 72.0
+        for seg in all_segs:
+            if seg.bbox:
+                seg.bbox = tuple(round(float(v) / px_per_pt, 1) for v in seg.bbox)
         all_segs.sort(key=lambda s: (round((s.bbox or (0, 0, 0, 0))[1], 1), -(s.bbox or (0, 0, 0, 0))[0]))
         gaps = [{"type": "figure", "bbox": s.bbox, "note": s.meta.get("note", "")} for s in fig_segs]
+        if not all_segs:
+            gaps.append({"type": "empty_page",
+                         "note": "the scan produced no text, no table and no figure region"})
         # numbers are the fragile part: count digit-bearing words we are not sure of
         px_per_pt = self.dpi / 72.0
         unsure = [(w, c, b) for l in lines for (w, c, b) in l.words

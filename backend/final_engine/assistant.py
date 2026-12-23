@@ -7,7 +7,27 @@ writes itself are conversational glue, and they are marked as such.
 import re
 
 
-from . import arabic, compose, quiz, summary
+from . import arabic, compose, quality, quiz, summary
+
+# Section gate: OFF until the extractor emits `section_title` per segment (asked
+# for on Dec 23; the field lands with section_level, from typography). When it is
+# on, a quote whose section shares no content word with the question is out of
+# scope and the question refuses. When a quote has no section title above it the
+# section is unknown and the gate does not fire: unknown structure is not
+# evidence against. Measured on the accounting book with the current headings
+# (labels like «مثال:» rather than titles) it costs 71-89% of correct answers, so
+# it stays off until the titles are real. See tests/experiment_heading_gate.py.
+SECTION_GATE = False
+
+
+def section_allows(section_title, qterms):
+    """True when the section above the quote is unknown or shares a content word."""
+    if not section_title:
+        return True
+    st = set(arabic.index_terms(section_title))
+    if not st:
+        return True
+    return bool(st & set(qterms))
 
 FOLLOWUP_CUES = ("وده", "ودي", "وده ليه", "وليه", "ليه", "طب", "يعني", "وبعدين", "بعد كده",
                  "أكمل", "كمل", "وضح", "مش فاهم", "مثال", "تاني", "أكتر", "اكتر", "ده", "دي")
@@ -113,10 +133,15 @@ class Assistant:
         return len([t for t in qterms if len(t) >= 3]) <= 1
 
     def _cite(self, page, heading, label=None):
-        h = f" ({heading})" if heading else ""
-        if label:
-            return f"ص. {label} من الكتاب (صفحة الملف {page}){h}"
-        return f"ص. {page} من ملف الكتاب{heading and ' ' + '(' + heading + ')'}"
+        """One short locator: the printed number when we have it, the file page when not."""
+        if label and str(label) == str(page):
+            where = f"ص. {page}"
+        elif label:
+            where = f"ص. {label} من الكتاب (صفحة الملف {page})"
+        else:
+            where = f"ص. {page} من ملف الكتاب"
+        h = heading.strip(" :") if heading else ""
+        return f"{where} ({h})" if h else where
 
     def _cite_short(self, page, label=None):
         return f"ص. {label} من الكتاب" if label else f"ص. {page} من ملف الكتاب"
@@ -224,12 +249,19 @@ class Assistant:
     def answer_question(self, question, session_state=None):
         """One question in, one answer object out. The caller owns the state."""
         sess = Session.from_dict(session_state)
+
+        # The whole book may be unreadable: say that, never "not found".
+        if quality.document_is_unreadable(getattr(self.idx, "doc_quality", {}) or {}):
+            conf = self.idx.doc_quality["mean_confidence"]
+            return self._unreadable_document(conf, sess)
+
         out = self.ask(question, sess=sess)
         debug = out.get("debug") or {}
         refused = out.get("intent") == "refused"
         citations = [
             {"page": c["page"], "page_label": c.get("page_label"),
-             "heading": c.get("heading") or "", "quote": c.get("quote") or ""}
+             "heading": c.get("heading") or "", "quote": c.get("quote") or "",
+             "section_title": c.get("section_title")}
             for c in out.get("citations", [])
         ]
         # By construction, not by hope: an answered result must carry at least one
@@ -240,8 +272,38 @@ class Assistant:
             refused = True
             out["refusal"] = {"reason": "no_citation", "unknown": [], "nearest": []}
             out["reply"] = ("مش معايا نص من الكتاب أثبت بيه الإجابة دي، فمش هألفها. "
-                            "جرّب تسأل بصيغة تانية أو ابعتلي رقم الصفحة.")
+                            "جرب تسأل بصيغة تانية أو ابعتلي رقم الصفحة.")
             citations = []
+        # Section gate (off by default): the section above a quote must share a
+        # content word with the question, or the quote is out of scope.
+        if SECTION_GATE and not refused:
+            qt = arabic.index_terms(question)
+            off = [c for c in citations if not section_allows(c.get("section_title"), qt)]
+            if off:
+                refused = True
+                out["refusal"] = {"reason": "section_mismatch", "unknown": [],
+                                  "nearest": [{"page": c["page"], "page_label": c.get("page_label"),
+                                               "heading": c.get("section_title") or "",
+                                               "snippet": ""} for c in off]}
+                out["reply"] = ("الحتة اللي في الكتاب دي بتتكلم في موضوع تاني، "
+                                "فمش هأجاوب من غير ما ألاقي نص في نفس الموضوع.")
+                citations = []
+
+        # A page we could not read is not a page that does not say it.
+        if not refused:
+            q = (getattr(self.idx, "page_quality", {}) or {}).get(citations[0]["page"]) if citations else None
+            if quality.page_is_unreadable(q):
+                return self._unreadable_page(q, citations, sess)
+        elif not out.get("citations"):
+            near = (out.get("refusal") or {}).get("nearest") or []
+            bad = [n for n in near
+                   if quality.page_is_unreadable((getattr(self.idx, "page_quality", {}) or {}).get(n.get("page")))]
+            if bad:
+                return self._unreadable_page(
+                    (getattr(self.idx, "page_quality", {}) or {}).get(bad[0]["page"]),
+                    [{"page": n["page"], "page_label": n.get("page_label"),
+                      "heading": n.get("heading", ""), "quote": ""} for n in near], sess)
+
         entity = sess.entity
         binding = None
         if out.get("followup") and entity:
@@ -254,6 +316,7 @@ class Assistant:
             "binding": binding,
             "intent": out.get("intent"),
             "followup": bool(out.get("followup")),
+            "unreadable": out.get("unreadable"),
             "refusal": None if not refused else {
                 "reason": (out.get("refusal") or {}).get("reason", debug.get("reason", "no_evidence")),
                 "unknown": (out.get("refusal") or {}).get("unknown", debug.get("unknown", [])),
@@ -261,6 +324,41 @@ class Assistant:
             },
             "session_state": sess.to_dict(),
         }
+
+    # --- the third state --------------------------------------------------
+    def _unreadable_payload(self, scope, page=None, confidence=None, unreadable=0, nearest=None):
+        return {"status": "unreadable", "citations": [], "refusal": None,
+                "unreadable": {"scope": scope, "page": page,
+                               "page_label": (nearest[0].get("page_label") if nearest else None),
+                               "confidence": confidence,
+                               "unreadable_segments": unreadable,
+                               "nearest": nearest or []}}
+
+    def _unreadable_document(self, conf, sess):
+        text = ("النسخة اللي رفعتها من الكتاب مش واضحة كفاية عندي، ومش هجاوب منها. "
+                "الإجابة من كتاب مش مقروء بتبقى تخمين، وأنا مش هخمن في مادتك. "
+                "لو فيه نسخة أوضح أو صور للصفحات، ارفعها وأنا أقراها من جديد.")
+        out = self._unreadable_payload("document", confidence=conf)
+        out.update({"text": text, "intent": "unreadable", "followup": False,
+                    "binding": None, "session_state": sess.to_dict()})
+        return out
+
+    def _unreadable_page(self, rec, citations, sess):
+        page = (rec or {}).get("page") or (citations[0]["page"] if citations else None)
+        label = (rec or {}).get("page_label") or (citations[0].get("page_label") if citations else None)
+        conf = (rec or {}).get("mean_confidence")
+        bad = (rec or {}).get("unreadable_segments") or 0
+        where = f"ص. {label}" if label else f"ص. {page}"
+        text = (f"{where} هي اللي فيها الإجابة، بس مش واضحة كفاية عندي، فمش هقتبس منها. "
+                "مش هقول إن الكتاب مش فيه الإجابة، لأن المشكلة في القراءة مش في الكتاب. "
+                "لو تقدر ترفع نسخة أوضح أو تصور الصفحة دي، هقراها وأجاوبك عليها.")
+        out = self._unreadable_payload("page", page=page, confidence=conf, unreadable=bad,
+                                       nearest=[{"page": page, "page_label": label,
+                                                 "heading": (rec or {}).get("heading", ""),
+                                                 "snippet": ""}])
+        out.update({"text": text, "intent": "unreadable", "followup": False,
+                    "binding": None, "session_state": sess.to_dict()})
+        return out
 
     # --- handlers --------------------------------------------------------
     def _answer(self, text, qterms, unresolved, soft, intent, page_window, sess, followup,
@@ -276,6 +374,13 @@ class Assistant:
                     f"أقرب صفحة لقيتها مش بتتكلم عن «{w}» تحديدًا، فمش هجاوب من دماغي.\n"
                     f"أقرب حاجة: {near_txt}\n"
                     "لو السؤال في فصل تاني، ابعتلي اسمه أو رقم الصفحة."
+                )
+            elif res.get("reason") == "code_lookup_without_row":
+                reply = (
+                    "الرقم أو الكود ده موجود في جدول في الكتاب، والجدول ده مش مقروء عندي "
+                    "بشكل يخليني أنقل منه سطر كامل، فمش هأديك رقم من غير ما أوريك مكانه.\n"
+                    f"أقرب حاجة لقيتها: {near_txt}\n"
+                    "لو تقدر ترفع نسخة أوضح من الصفحة، هقرا الجدول وأجاوب."
                 )
             elif res.get("reason") == "term_not_in_book":
                 words = "، ".join(f"«{w}»" for w in res["unknown"][:2])
@@ -293,30 +398,41 @@ class Assistant:
             return {"reply": reply, "intent": "refused", "citations": [], "debug": res}
 
         p = res["primary"]
-        lines = [f"حسب {self.doc_name}، {self._cite(p['page'], p['heading'], p.get('page_label'))}:"]
-        lines.append(f"«{p['quote']}»")
+        if res.get("mode") == "two_sides" and res.get("supporting"):
+            s2 = res["supporting"]
+            lines = ["فيه مكانين في الكتاب بيتكلموا عن السؤال ده:"]
+            lines.append(f"• {self._cite(p['page'], p['heading'], p.get('page_label'))}: «{p['quote']}»")
+            lines.append(f"• {self._cite(s2['page'], s2['heading'], s2.get('page_label'))}: «{s2['quote']}»")
+            citations = [
+                {"page": p["page"], "page_label": p.get("page_label"), "heading": p["heading"],
+                 "quote": p["quote"], "section_title": p.get("section_title")},
+                {"page": s2["page"], "page_label": s2.get("page_label"), "heading": s2["heading"],
+                 "quote": s2["quote"], "section_title": s2.get("section_title")},
+            ]
+            if followup:
+                bind = self._bind_entity(sess)
+                if bind:
+                    lines.insert(0, bind)
+            return {"reply": "\n".join(lines), "intent": intent, "citations": citations, "debug": res}
+        lines = [f"{self._cite(p['page'], p['heading'], p.get('page_label'))}: «{p['quote']}»"]
         citations = [{"page": p["page"], "page_label": p.get("page_label"),
-                      "heading": p["heading"], "quote": p["quote"]}]
+                      "heading": p["heading"], "quote": p["quote"],
+                      "section_title": p.get("section_title")}]
         if res.get("supporting"):
             s = res["supporting"]
-            lines.append(f"وكمان {self._cite(s['page'], s['heading'], s.get('page_label'))}:")
-            lines.append(f"«{s['quote']}»")
+            lines.append(f"وكمان {self._cite(s['page'], s['heading'], s.get('page_label'))}: «{s['quote']}»")
             citations.append({"page": s["page"], "page_label": s.get("page_label"),
-                              "heading": s["heading"], "quote": s["quote"]})
+                              "heading": s["heading"], "quote": s["quote"],
+                              "section_title": s.get("section_title")})
 
         if intent == "howto":
             nxt = self._next_step(p["page"], p["heading"])
             if nxt:
                 lines.append(f"الخطوة اللي بعدها في الكتاب: {nxt['heading']} — ص. {nxt['page']}.")
-        elif intent == "causal":
-            lines.append("(ده اللي الكتاب بيقوله بالنص، مش تفسير من عندي.)")
-
         if followup:
             bind = self._bind_entity(sess)
             if bind:
                 lines.insert(0, bind)
-            lines.append("(كملت على نفس الموضوع اللي كنا فيه.)")
-        lines.append("(الاقتباسات من الكتاب نفسه؛ الكلام اللي برّا الأقواس كلامي أنا.)")
         return {"reply": "\n".join(lines), "intent": intent, "citations": citations, "debug": res}
 
     def _nextstep(self, sess):
@@ -347,29 +463,72 @@ class Assistant:
                                "heading": nxt["heading"], "quote": quote}]}
 
     def _compare(self, text, sess):
-        """Two sides of a comparison, each quoted from its own page."""
+        """Two sides, each quoted from its own evidence, labelled.
+
+        Same rendering as the two-evidence answer: the student sees what the book
+        says about each side, with a locator for each, and no sentence invented to
+        join them.
+        """
         raw = arabic.clean(text)
         m = re.search(r"بين\s+(.+?)\s+(?:و|وال|و\s*ال)(.+)", raw)
         sides = [m.group(1).strip(" ؟?"), m.group(2).strip(" ؟?")] if m else []
         if len(sides) < 2:
-            return self._answer(text, [t for t in self.idx.query_terms(text)["terms"]], [], [],
+            qt = self.idx.query_terms(text)
+            return self._answer(text, qt["terms"], qt["unresolved"], qt["soft"],
                                 "compare", None, sess, False)
-        lines, cites = ["الفرق بين الاتنين من الكتاب:"], []
+
+        found, missing = [], []
         for side in sides:
             qt = self.idx.query_terms(side)
             res = compose.answer(self.idx, side, qt["terms"], unresolved=qt["unresolved"],
                                  soft=qt["soft"], intent="compare")
-            if res["status"] != "answered":
-                lines.append(f"• «{side}»: مش لاقي له نص واضح في الكتاب.")
-                continue
-            p = res["primary"]
-            lines.append(f"• «{side}» — ص. {p['page']}: «{p['quote']}»")
-            cites.append({"page": p["page"], "heading": p["heading"], "quote": p["quote"]})
-        if not cites:
-            lines.append("مفيش ناحية منهم لاقي لها نص في الكتاب، فمش هقارن من دماغي.")
-            return {"reply": "\n".join(lines), "intent": "refused", "citations": [],
+            if res["status"] == "answered":
+                p = res["primary"]
+                found.append({"side": side, "page": p["page"], "page_label": p.get("page_label"),
+                              "heading": p["heading"], "quote": p["quote"]})
+            else:
+                missing.append(side)
+
+        # the same quote twice is not a comparison
+        if len(found) == 2 and found[0]["quote"] == found[1]["quote"]:
+            alt = None
+            head = [t for t in self.idx.query_terms(found[1]["side"])["terms"]]
+            for unit in self.idx.segments:
+                if unit["page"] != found[1]["page"] or unit["text"] == found[0]["quote"]:
+                    continue
+                for sent in compose.sentences(unit["text"]):
+                    terms = set(arabic.index_terms(sent))
+                    if not (any(arabic.present(t, terms) for t in head) and len(sent.split()) >= 5):
+                        continue
+                    candidate = compose.trim(compose.focus(sent, head))[0]
+                    if ("|" in candidate and len(candidate.split()) < 12) or compose.looks_tabular(candidate):
+                        continue
+                    alt = {"side": found[1]["side"], "page": unit["page"],
+                           "page_label": unit.get("page_label"), "heading": unit["heading"],
+                           "quote": candidate}
+                    break
+                if alt:
+                    break
+            if alt and alt["quote"] != found[0]["quote"]:
+                found[1] = alt
+            else:
+                missing.append(found[1]["side"])
+                found = found[:1]
+
+        if not found:
+            return {"reply": "مش لاقي نص واضح في الكتاب عن أي من الناحيتين، فمش هقارن من دماغي.\n"
+                             "لو فيه فصل معين، ابعتلي اسمه.",
+                    "intent": "refused", "citations": [],
                     "refusal": {"reason": "low_coverage", "unknown": [], "nearest": []}}
-        lines.append("(كل ناحية متقتبسة من صفحتها؛ مفيش مقارنة مكتوبة من عندي.)")
+
+        lines = ["الكتاب بيقول إيه عن كل ناحية:"]
+        cites = []
+        for f in found:
+            lines.append(f"• «{f['side']}» — {self._cite(f['page'], f['heading'], f.get('page_label'))}: «{f['quote']}»")
+            cites.append({"page": f["page"], "page_label": f.get("page_label"),
+                          "heading": f["heading"], "quote": f["quote"]})
+        for side in missing:
+            lines.append(f"• «{side}»: مش لاقي له نص واضح في الكتاب.")
         return {"reply": "\n".join(lines), "intent": "compare", "citations": cites}
 
     def _summary(self, text, sess):
@@ -387,7 +546,6 @@ class Assistant:
         for i, pt in enumerate(s["points"], 1):
             lines.append(f"{i}. ص. {pt['page']}: «{pt['text']}»")
             cites.append({"page": pt["page"], "heading": s["chapter"], "quote": pt["text"]})
-        lines.append("(مفيش نقطة من برّه الكتاب؛ اللي مش موجود في النص مش موجود في الملخص.)")
         return {"reply": "\n".join(lines), "intent": "summary", "citations": cites, "debug": s}
 
     def _quiz(self, text, sess):
@@ -395,7 +553,7 @@ class Assistant:
         q = quiz.make_quiz(self.idx, hint)
         if q["status"] != "ok" or not q.get("source_sentence"):
             return {"reply": "مش لاقي تعريفات كفاية في الفصل ده أعمل منها سؤال، "
-                             "فمش هألف سؤال من برّه الكتاب.",
+                             "فمش هألف سؤال من برا الكتاب.",
                     "intent": "refused", "citations": [],
                     "refusal": {"reason": "no_candidates", "unknown": [], "nearest": []}}
         opts = "\n".join(f"{chr(1571+i)}. {o}" for i, o in enumerate(q["options"]))
@@ -430,7 +588,6 @@ class Assistant:
         lines = [f"خطة {heading} من الكتاب نفسه:"]
         for i, sg in enumerate(steps, 1):
             lines.append(f"{i}. {self._cite_short(sg['page'], sg.get('page_label'))}: {sg['heading']}")
-        lines.append("(الترتيب هو ترتيب الكتاب، مش ترتيب من عندي.)")
         return {
             "reply": "\n".join(lines),
             "intent": "plan",

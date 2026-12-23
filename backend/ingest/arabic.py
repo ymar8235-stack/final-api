@@ -74,10 +74,13 @@ def fix_lam_alef(text: str) -> str:
     "الاتجاه" as "االتجاه". "اال" is not a legal Arabic sequence, so the
     repair is safe to apply repeatedly.
     """
+    # "اال" is the common decomposition; "األ"/"اإل"/"اآل" are the same bug with a
+    # hamza carrier. Only invalid sequences are touched, so correct "الأ" is safe.
     prev = None
     while prev != text:
         prev = text
         text = text.replace("اال", "الا")
+        text = text.replace("األ", "الأ").replace("اإل", "الإ").replace("اآل", "الآ")
     return text
 
 
@@ -181,7 +184,7 @@ def reversal_score(text: str) -> float:
 
 
 def looks_reversed(text: str) -> bool:
-    return reversal_score(text) >= 1.8
+    return _word_reversed_ratio(text) >= 0.4
 
 
 def _unreverse_token(token: str) -> str:
@@ -190,14 +193,30 @@ def _unreverse_token(token: str) -> str:
     return _NON_ARABIC_RUN.sub(lambda m: m.group(0)[::-1], fixed)
 
 
-def _word_reversed_ratio(text: str) -> float:
-    """Fraction of words that look letter-reversed (article at the end, ta-marbuta
-    at the start). This is the signal that decides the repair."""
+def _article_share(text: str) -> float:
     words = [w for w in _WORD_SPLIT.split(text) if w.strip() and is_arabic_char(w[0])]
     if not words:
         return 0.0
-    hits = sum(1 for w in words if w.endswith("لا") or w.startswith("ة"))
-    return hits / len(words)
+    return sum(1 for w in words if w.startswith("ال")) / len(words)
+
+
+def _word_reversed_ratio(text: str) -> float:
+    """How strongly the text looks reversed, on a 0..1 scale.
+
+    The signal is the definite article: in logical Arabic many words start with
+    "ال"; in a reversed word it lands at the end. So compare the article share of
+    the text with the article share of its own reversal - whichever side carries
+    more well-formed "ال..." words is the logical one. This works on short cells
+    where counting end-of-word "لا" does not.
+    """
+    words = [w for w in _WORD_SPLIT.split(text) if w.strip() and is_arabic_char(w[0])]
+    if len(words) < 2:
+        return 0.0
+    here = _article_share(text)
+    flipped = _article_share(" ".join(_unreverse_token(w) for w in words))
+    if flipped <= here:
+        return 0.0
+    return min(1.0, (flipped - here) / max(here, 0.2))
 
 
 def reversed_ratio(text: str) -> float:

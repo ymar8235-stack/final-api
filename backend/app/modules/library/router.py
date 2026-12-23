@@ -16,16 +16,16 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import door
 from app.api.deps import student_db
 from app.core.config import get_settings
-from app.core.errors import Conflict, ValidationFailed
+from app.core.errors import Conflict, NotFound, ValidationFailed
 from app.jobs.intake import intake_blob
-from app.modules.library import quality, storage
+from app.modules.library import quality, render, storage
 from app.modules.library.models import ContentJob, Document, DocumentBlob
 from app.modules.library.schemas import (
     DocumentOut,
@@ -94,6 +94,68 @@ def get_document(document_id: uuid.UUID, db: Session = Depends(student_db)):
 def get_page(document_id: uuid.UUID, page_number: int, db: Session = Depends(student_db)):
     """Page text for the reader. This is where a citation lands."""
     return PageOut.model_validate(door.get_page(db, document_id, page_number))
+
+
+@router.get(
+    "/documents/{document_id}/pages/{page_number}/image",
+    responses={200: {"content": {"image/jpeg": {}, "image/png": {}}}},
+)
+def get_page_image(
+    document_id: uuid.UUID,
+    page_number: int,
+    dpi: int = render.DEFAULT_DPI,
+    box: str | None = None,
+    format: str = "jpeg",
+    db: Session = Depends(student_db),
+):
+    """The page as a raster, or just one rectangle of it.
+
+    This is what a citation is drawn on. A scanned page has no text to render, and
+    for a number we will not state ourselves the product shows the crop instead of
+    the number, so the client needs pixels from the page itself.
+
+    Pass `box=x0,y0,x1,y1` in PDF points to get only the region a citation needs:
+    it is smaller, sharper at the same dpi, and cheaper on a phone than a whole
+    page. Both forms are private to the document's owner and cacheable.
+    """
+    document = door.get_document(db, document_id)
+    blob = db.scalar(select(DocumentBlob).where(DocumentBlob.id == document.blob_id))
+    if blob is None or blob.extraction_state != "extracted":
+        raise NotFound("this document has not been extracted yet")
+
+    rect: list[float] | None = None
+    if box:
+        try:
+            rect = [float(part) for part in box.split(",")]
+        except ValueError as exc:
+            raise ValidationFailed("box must be four numbers: x0,y0,x1,y1") from exc
+
+    try:
+        path = storage.materialize(blob.storage_key)
+        rendered = render.render_page(path, page_number, dpi=dpi, box=rect, image_format=format)
+    except render.RenderError as exc:
+        raise ValidationFailed(str(exc)) from exc
+    except storage.StorageUnavailable as exc:
+        raise NotFound(str(exc)) from exc
+
+    # The bytes for a given page, dpi and rectangle never change, because the key
+    # is the content hash. A phone that re-asks for the same citation should not
+    # pay for it twice.
+    etag = f'"{blob.storage_key}-p{page_number}-d{dpi}-{box or "full"}-{format}"'
+    return Response(
+        content=rendered.data,
+        media_type=f"image/{format}",
+        headers={
+            "cache-control": "private, max-age=86400",
+            "etag": etag,
+            # The rectangle these pixels actually cover, in points, and whether it
+            # had to be cut to fit the page. A client that asked for more than the
+            # page holds can tell the difference between "this is the region" and
+            # "this is part of it".
+            "x-crop-box": ",".join(str(v) for v in rendered.clip),
+            "x-crop-clipped": "true" if rendered.clipped else "false",
+        },
+    )
 
 
 @router.get(

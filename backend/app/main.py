@@ -32,7 +32,7 @@ def create_app() -> FastAPI:
     # The demo page exists so a person can try the product without curl. It is
     # never mounted in production: it has no auth of its own and is not a
     # product surface.
-    if settings.env != "production":
+    if settings.demo_page_enabled or settings.env != "production":
         from app.api.demo import router as demo_router
 
         app.include_router(demo_router)

@@ -74,6 +74,10 @@ class PageOut(BaseModel):
     ocr_engine: str | None
     mean_confidence: float | None = None
     gaps: list | None = None
+    # The page's own size in PDF points. A client needs it to map a crop
+    # rectangle, which is always in points, onto a screen.
+    width_pt: float | None = None
+    height_pt: float | None = None
 
 
 class TableOut(BaseModel):

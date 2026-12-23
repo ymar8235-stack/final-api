@@ -27,6 +27,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.db import _session_factory
+from app.core.config import get_settings
 from app.modules.library import storage
 from app.modules.library.models import ContentJob, DocumentBlob
 
@@ -47,13 +48,25 @@ def intake_blob(*, data: bytes, sha256: str, mime_type: str, filename: str) -> I
         blob = session.scalar(select(DocumentBlob).where(DocumentBlob.sha256 == sha256))
         deduplicated = blob is not None
 
+        if blob is not None and not storage.exists(blob.storage_key):
+            # A free host wipes its disk on every restart. The rows survived and
+            # the bytes did not, so put the bytes back. A book that finished
+            # extraction keeps its segments - only its page images were gone -
+            # while one that never finished is sent back through the worker.
+            key = storage.save_bytes(data, sha256, storage.suffix_for(mime_type, filename))
+            blob.storage_key = key
+            blob.storage_backend = get_settings().storage_backend
+            if blob.extraction_state != "extracted":
+                blob.extraction_state = "pending"
+            session.commit()
+
         if blob is None:
             key = storage.save_bytes(data, sha256, storage.suffix_for(mime_type, filename))
             blob = DocumentBlob(
                 sha256=sha256,
                 byte_size=len(data),
                 mime_type=mime_type,
-                storage_backend="local",
+                storage_backend=get_settings().storage_backend,
                 storage_key=key,
                 language="ar",
                 extraction_state="pending",
@@ -61,16 +74,6 @@ def intake_blob(*, data: bytes, sha256: str, mime_type: str, filename: str) -> I
             session.add(blob)
             session.commit()
             session.refresh(blob)
-        elif not storage.exists(blob.storage_key):
-            # The row survived but the bytes did not. That is the normal case on
-            # an ephemeral disk: every restart wipes the files while the database
-            # keeps pointing at them, so a dedupe hit on the same book would hand
-            # back a job whose file is gone and the worker would fail with
-            # "stored file is missing" for ever. Re-write the bytes we were just
-            # given and let the job run again.
-            storage.save_bytes(data, sha256, storage.suffix_for(mime_type, filename))
-            blob.extraction_state = "pending"
-            session.commit()
 
         already_extracted = blob.extraction_state == "extracted"
 

@@ -137,6 +137,24 @@ def _clear_previous(session: Session, blob_id: uuid.UUID) -> None:
     session.flush()
 
 
+def _table_has_no_words(segment: dict) -> bool:
+    """A table whose every cell is empty or punctuation.
+
+    Measured on a real scanned Arabic book: the table detector fires on noise and
+    returns eleven rows of empty cells with `parsed: true`, and the segment text
+    is `" |  | "` repeated. Stored, that is a citation that quotes nothing, and
+    retrieval can match it because it is long. A grid with no letter and no digit
+    in it is not a table, whatever the detector said.
+    """
+    if segment.get("kind") not in ("table", "table_row"):
+        return False
+    cells = (segment.get("table") or {}).get("cells")
+    if not cells:
+        return False
+    flat = cells if all(isinstance(c, str) for c in cells) else [c for r in cells for c in r]
+    return not any(any(ch.isalnum() for ch in (cell or "")) for cell in flat if isinstance(cell, str))
+
+
 def record_engine_stats(session: Session, blob: DocumentBlob) -> None:
     """Store what the engine excluded when it assembled this document.
 
@@ -172,6 +190,13 @@ def record_engine_stats(session: Session, blob: DocumentBlob) -> None:
 
 def persist_contract(session: Session, blob: DocumentBlob, contract: dict) -> dict:
     """Write pages, structure and segments. Page numbers are never invented."""
+    # A grid the detector hallucinated is dropped before storage rather than
+    # stored as an unciteable fragment.
+    kept = [seg for seg in contract["segments"] if not _table_has_no_words(seg)]
+    empty_tables = len(contract["segments"]) - len(kept)
+    if empty_tables:
+        contract = {**contract, "segments": kept}
+
     _clear_previous(session, blob.id)
 
     segments_by_page: dict[int, list[dict]] = {}
@@ -307,6 +332,7 @@ def persist_contract(session: Session, blob: DocumentBlob, contract: dict) -> di
     # A table too wide to split into rows comes back as one coarse block. The
     # contract flags the segment but counts nothing, and the student needs to be
     # told in Arabic, so the count is derived here and stored beside the rest.
+    q["empty_tables_dropped"] = empty_tables
     q["tables_over_segmented"] = sum(
         1 for seg in contract["segments"] if "table_over_segmented" in (seg.get("flags") or [])
     )
@@ -352,9 +378,10 @@ def run_job(job_id: uuid.UUID) -> None:
             _fail(session, job, job and blob or None, "blob is missing")  # type: ignore[arg-type]
             return
 
-        path = storage.path_for(blob.storage_key)
-        if not path.exists():
-            _fail(session, job, blob, f"stored file is missing: {blob.storage_key}")
+        try:
+            path = storage.materialize(blob.storage_key)
+        except storage.StorageUnavailable as exc:
+            _fail(session, job, blob, f"stored file is unavailable: {exc}")
             return
 
         try:

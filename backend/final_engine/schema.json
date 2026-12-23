@@ -4,63 +4,257 @@
   "title": "Final engine answer object",
   "type": "object",
   "additionalProperties": false,
-  "required": ["status", "text", "citations", "binding", "intent", "followup", "refusal", "session_state"],
+  "required": [
+    "status",
+    "text",
+    "citations",
+    "binding",
+    "intent",
+    "followup",
+    "refusal",
+    "unreadable",
+    "session_state"
+  ],
   "properties": {
     "status": {
-      "enum": ["answered", "refused"],
-      "description": "answered = every claim below carries a page and a quote. refused = the material does not answer it; citations is empty."
+      "enum": [
+        "answered",
+        "refused",
+        "unreadable"
+      ],
+      "description": "answered = every claim below carries a page and a quote. refused = the material does not answer it. unreadable = the engine could not read the page or the book well enough to answer, which is NOT the same statement as refused."
     },
-    "text": {"type": "string", "minLength": 1},
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
     "citations": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["page", "page_label", "heading", "quote"],
+        "required": [
+          "page",
+          "page_label",
+          "heading",
+          "quote"
+        ],
         "properties": {
-          "page": {"type": "integer", "minimum": 1, "description": "1-based page index inside the uploaded file."},
-          "page_label": {"type": ["string", "null"], "description": "Number printed on the page, when the extraction lane supplies it. null = unknown, never a guess."},
-          "heading": {"type": "string"},
-          "quote": {"type": "string", "minLength": 1, "description": "Verbatim sentence from that page."}
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based page index inside the uploaded file."
+          },
+          "page_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Number printed on the page, when the extraction lane supplies it. null = unknown, never a guess."
+          },
+          "heading": {
+            "type": "string"
+          },
+          "quote": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Verbatim sentence from that page."
+          },
+          "section_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Section title the extractor places above the quote. null = the page has no section above it; the engine then treats the section as unknown, never as evidence against."
+          }
         }
       }
     },
     "binding": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Set on a follow-up: the entity the pronoun in the student's message was bound to.",
       "additionalProperties": false,
-      "required": ["label", "page", "page_label"],
+      "required": [
+        "label",
+        "page",
+        "page_label"
+      ],
       "properties": {
-        "label": {"type": "string", "minLength": 1},
-        "page": {"type": "integer", "minimum": 1},
-        "page_label": {"type": ["string", "null"]}
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "page_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "intent": {
-      "enum": ["define", "question", "causal", "howto", "compare", "summary", "quiz", "plan", "nextstep", "refused"]
+      "enum": [
+        "define",
+        "question",
+        "causal",
+        "howto",
+        "compare",
+        "summary",
+        "quiz",
+        "plan",
+        "nextstep",
+        "refused",
+        "unreadable"
+      ]
     },
-    "followup": {"type": "boolean"},
+    "followup": {
+      "type": "boolean"
+    },
     "refusal": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "additionalProperties": false,
-      "required": ["reason", "unknown", "nearest"],
+      "required": [
+        "reason",
+        "unknown",
+        "nearest"
+      ],
       "properties": {
         "reason": {
-          "enum": ["term_not_in_book", "core_term_missing", "low_coverage", "no_terms",
-                   "no_candidates", "no_evidence", "end_of_material", "no_citation"]
+          "enum": [
+            "term_not_in_book",
+            "core_term_missing",
+            "low_coverage",
+            "no_terms",
+            "no_candidates",
+            "no_evidence",
+            "end_of_material",
+            "no_citation",
+            "head_term_missing",
+            "ambiguous",
+            "section_mismatch"
+          ]
         },
-        "unknown": {"type": "array", "items": {"type": "string"}},
+        "unknown": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "nearest": {
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["page", "page_label", "heading", "snippet"],
+            "required": [
+              "page",
+              "page_label",
+              "heading",
+              "snippet"
+            ],
             "properties": {
-              "page": {"type": "integer"},
-              "page_label": {"type": ["string", "null"]},
-              "heading": {"type": "string"},
-              "snippet": {"type": "string"}
+              "page": {
+                "type": "integer"
+              },
+              "page_label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "heading": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "unreadable": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Set when status is unreadable: what could not be read, and how badly.",
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "page",
+        "page_label",
+        "confidence",
+        "unreadable_segments",
+        "nearest"
+      ],
+      "properties": {
+        "scope": {
+          "enum": [
+            "document",
+            "page"
+          ]
+        },
+        "page": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "page_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "unreadable_segments": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nearest": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "page",
+              "page_label",
+              "heading",
+              "snippet"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer"
+              },
+              "page_label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "heading": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              }
             }
           }
         }
@@ -69,21 +263,70 @@
     "session_state": {
       "type": "object",
       "description": "Opaque to the caller: store it and pass it back on the next turn.",
-      "required": ["turns", "topic_terms", "topic_text", "last_page", "last_heading", "last_quote", "entity"],
+      "required": [
+        "turns",
+        "topic_terms",
+        "topic_text",
+        "last_page",
+        "last_heading",
+        "last_quote",
+        "entity"
+      ],
       "properties": {
-        "turns": {"type": "array"},
-        "topic_terms": {"type": "array", "items": {"type": "string"}},
-        "topic_text": {"type": "string"},
-        "last_page": {"type": ["integer", "null"]},
-        "last_heading": {"type": "string"},
-        "last_quote": {"type": "string"},
+        "turns": {
+          "type": "array"
+        },
+        "topic_terms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "topic_text": {
+          "type": "string"
+        },
+        "last_page": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_heading": {
+          "type": "string"
+        },
+        "last_quote": {
+          "type": "string"
+        },
         "entity": {
-          "type": ["object", "null"],
+          "type": [
+            "object",
+            "null"
+          ],
           "properties": {
-            "term": {"type": ["string", "null"]},
-            "label": {"type": ["string", "null"]},
-            "page": {"type": ["integer", "null"]},
-            "page_label": {"type": ["string", "null"]}
+            "term": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "page": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "page_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         }
       }
@@ -91,15 +334,65 @@
   },
   "allOf": [
     {
-      "if": {"properties": {"status": {"const": "answered"}}},
-      "then": {"properties": {"refusal": {"type": "null"}, "citations": {"minItems": 1}}}
-    },
-    {
-      "if": {"properties": {"status": {"const": "refused"}}},
+      "if": {
+        "properties": {
+          "status": {
+            "const": "answered"
+          }
+        }
+      },
       "then": {
         "properties": {
-          "refusal": {"type": "object"},
-          "citations": {"maxItems": 0}
+          "refusal": {
+            "type": "null"
+          },
+          "citations": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "refused"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "refusal": {
+            "type": "object"
+          },
+          "citations": {
+            "maxItems": 0
+          },
+          "unreadable": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "unreadable"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "refusal": {
+            "type": "null"
+          },
+          "citations": {
+            "maxItems": 0
+          },
+          "unreadable": {
+            "type": "object"
+          }
         }
       }
     }

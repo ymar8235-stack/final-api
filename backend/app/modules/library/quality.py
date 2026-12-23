@@ -99,6 +99,15 @@ def warnings_for(quality: dict) -> list[str]:
     if unquotable > 0:
         out.append(f"{unquotable} مقطعًا فيه سطور مقلوبة، ومش هقتبس منه حتى لو كان هو الأقرب للسؤال.")
 
+    # A table the detector invented from noise: it had no readable cell, so it was
+    # dropped. The count matters because a page of these means the scan defeated
+    # the reader, which the student should hear as "this book is hard to read"
+    # rather than as silence.
+    if (quality.get("empty_tables_dropped") or 0) > 0:
+        out.append(
+            f"{quality['empty_tables_dropped']} جدولًا لم نقرأ فيه حرفًا واحدًا، فتجاهلناه بدل ما نعرضه فاضي."
+        )
+
     if (quality.get("figures_not_read") or 0) > 0:
         out.append(f"{quality['figures_not_read']} شكلًا أو صورة لم نقرأ ما بداخلها.")
     if (quality.get("unreadable_segments") or 0) > 0:
