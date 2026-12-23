@@ -247,8 +247,20 @@ $('ask').onclick = ask;
 $('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
 
 (async function init() {
+  // The free instance sleeps when idle, and the first request after that waits
+  // for it to wake. A deliberate wait reads as patience; an empty page reads as
+  // broken. Say what is happening after a couple of seconds, and clear it the
+  // moment the app answers.
+  let settled = false;
+  const waking = setTimeout(() => {
+    if (!settled) {
+      setStatus('بنصحّي التطبيق… أول فتحة بعد فترة سكون ممكن تاخد من ثانية لعشرات الثواني. استنى شوية.', 8);
+    }
+  }, 2500);
   try {
     await bootstrap();
+    settled = true;
+    clearTimeout(waking);
     setStatus('جاهز. اختار ملف أو جرّب المذكرة الجاهزة.');
     // ?autorun=1 makes the page drive itself, so a screenshot can show the
     // real end state without anyone clicking.
@@ -265,7 +277,9 @@ $('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
       }
     }
   } catch (e) {
-    setStatus('تعذر التهيئة: ' + e.message);
+    settled = true;
+    clearTimeout(waking);
+    setStatus('تعذر التهيئة: ' + e.message + ' — اعمل تحديث للصفحة وجرّب تاني.');
   }
 })();
 </script>
