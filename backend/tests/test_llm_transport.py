@@ -304,6 +304,28 @@ def test_an_empty_answer_falls_through_to_the_next_model(monkeypatch, stub_facto
     assert blank.seen == []  # never even asked: the empty answer moved on at once
 
 
+def test_an_empty_answer_is_never_returned_to_the_caller(monkeypatch, stub_factory):
+    """200 with content "" is not an answer, and it cost 526 neurons to get.
+
+    Three separate calls returned it on both Cloudflare models with
+    finish_reason "length". So: the chain advances, the caller never sees an
+    empty string, and the attempt is recorded by name instead of vanishing.
+    """
+    stub = stub_factory(answer={"thesis": "x"})
+    _configure(monkeypatch, base=stub.url, models="only-model")
+
+    monkeypatch.setattr(
+        llm, "_post",
+        lambda url, payload, headers, timeout: {
+            "choices": [{"message": {"content": "   "}, "finish_reason": "length"}]
+        },
+    )
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete_json("اكتب", retries=1)
+    assert "empty answer" in str(caught.value)
+    assert "only-model" in str(caught.value)
+
+
 def test_each_model_in_the_chain_carries_its_own_parameters(monkeypatch, stub_factory):
     """qwen needs reasoning turned down; gemini has no such knob.
 
@@ -329,23 +351,28 @@ def test_each_model_in_the_chain_carries_its_own_parameters(monkeypatch, stub_fa
     sent = qwen.seen[0]
     assert sent["payload"]["model"] == "@cf/qwen/qwen3.8-27b"
     assert sent["payload"]["reasoning_effort"] == "low"  # the model's fact wins
-    assert sent["payload"]["max_tokens"] == 16384
+    # the model's own cap wins over the caller's 16384: a bigger cap on a
+    # reasoning model buys more thinking, not more answer
+    assert sent["payload"]["max_tokens"] == 4000
     assert sent["auth"] == "Bearer cf-key"
 
     # and the second provider is untouched by the first one's settings
     assert gemini.seen == []
 
 
-def test_a_model_that_needs_a_floor_gets_one(monkeypatch, stub_factory):
+def test_the_primary_model_runs_at_the_cap_it_was_measured_at(monkeypatch, stub_factory):
+    """glm finished a chapter in 33s at 3500 tokens and returned empty below 2600.
+
+    The cap is the measurement, so the entry carries it: the write step asking for
+    16384 must not turn into a five-minute generation that the 90s wall then kills.
+    """
     stub = stub_factory(answer={"thesis": "x"})
     monkeypatch.setenv("FINAL_LLM_MODELS", "cloudflare:@cf/zai-org/glm-4.7-flash")
     monkeypatch.setenv("FINAL_LLM_BASE_URL_CLOUDFLARE", stub.url)
     monkeypatch.setenv("FINAL_LLM_API_KEY_CLOUDFLARE", "cf-key")
 
-    # below 2600 output tokens glm returns an empty string, so the floor applies
-    # even when the caller asks for less
-    llm.complete_json("اكتب", max_tokens=1000, retries=0)
-    assert stub.seen[0]["payload"]["max_tokens"] == 2600
+    llm.complete_json("اكتب", max_tokens=16384, retries=0)
+    assert stub.seen[0]["payload"]["max_tokens"] == 3500
 
 
 def test_the_budget_refuses_to_start_a_chapter_it_cannot_pay_for():
@@ -379,3 +406,27 @@ def test_neurons_are_counted_from_what_the_provider_reports(monkeypatch, stub_fa
     monkeypatch.setattr(llm, "_post", post)
     llm.complete_json("اكتب", retries=0)
     assert llm.neurons_spent() == 410
+
+
+def test_an_unparseable_answer_falls_through_to_the_next_model(monkeypatch, stub_factory):
+    """A model that answers with prose is the same class of nothing as "".
+
+    Parsing outside the chain is worse than an empty answer, because the whole
+    chain has been paid for by the time anyone looks at the text. The chapter is
+    credited to the model whose answer actually parsed.
+    """
+    talker = stub_factory(answer={"thesis": "x"})
+    alive = stub_factory(answer={"thesis": "من التاني"})
+    _configure(monkeypatch, base=talker.url, models="talker,lite")
+
+    original_post = llm._post
+
+    def post(url, payload, headers, timeout):
+        if "talker" in json.dumps(payload):
+            return {"choices": [{"message": {"content": "هذا شرح طويل بلا أي JSON"}}]}
+        return original_post(alive.url + "/chat/completions", payload, headers, timeout)
+
+    monkeypatch.setattr(llm, "_post", post)
+    got, model = llm.complete_json_with_model("اكتب", retries=1)
+    assert got["thesis"] == "من التاني"
+    assert model == "gemini:lite"

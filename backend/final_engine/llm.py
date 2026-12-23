@@ -60,6 +60,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Any, Callable
 
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
@@ -91,21 +92,29 @@ DEFAULT_BASE = {
 # took 64s at the default reasoning effort; glm ignores reasoning_effort and
 # returns an empty string below 2600 output tokens.
 #
-# `min_tokens` is a floor, not a cap: a caller that needs 16384 output tokens for
-# a full chapter JSON still gets them, and a model that needs 3000 to answer at
-# all is never asked for less.
+# `max_tokens` is the model's own number and it wins over the caller's: these are
+# the caps the measurements were taken at, and a bigger cap on a reasoning model
+# buys more thinking, not more answer. FINAL_LLM_EXTRA can still raise it for one
+# deployment without a code change.
 MODEL_PROFILES: dict[str, dict] = {
-    "@cf/qwen/qwen3.8-27b": {
-        "min_tokens": 3000,
-        "timeout_s": 90,
-        "est_neurons": 410,
-        "extra_body": {"reasoning_effort": "low"},
-    },
+    # glm is primary: a full chapter's three sections in 33s, finish_reason
+    # "stop", 114 neurons, and no reasoning knob to turn down.
     "@cf/zai-org/glm-4.7-flash": {
-        "min_tokens": 2600,
-        "timeout_s": 120,
-        "est_neurons": 105,
+        "max_tokens": 3500,
+        "timeout_s": 90,
+        "est_neurons": 400,
         "extra_body": {},
+    },
+    # qwen writes slightly better prose and costs twenty times as much: 1,254
+    # neurons to truncate at 1.5 sections when the cap was 3000, three empty
+    # answers at 526 neurons each, and its reasoning alone runs 6,000-7,700
+    # characters before the answer starts. 180s, because a 60s timeout kills
+    # every chapter it starts halfway.
+    "@cf/qwen/qwen3.8-27b": {
+        "max_tokens": 4000,
+        "timeout_s": 180,
+        "est_neurons": 2200,
+        "extra_body": {"reasoning_effort": "low"},
     },
     "gemini-3.5-flash-lite": {"timeout_s": 60, "est_neurons": 0},
     "gemini-3.8-flash": {"timeout_s": 60, "est_neurons": 0},
@@ -114,10 +123,10 @@ MODEL_PROFILES: dict[str, dict] = {
 DEFAULT_MAX_TOKENS = 8192
 DEFAULT_TIMEOUT_S = 60
 
-# Cloudflare's free allowance, in neurons, per day (00:00 UTC). A chapter is
-# about 400-1000, so ten thousand is ten chapters: the budget refuses work it
-# cannot pay for instead of dying in the middle of one.
-NEURONS_PER_CHAPTER = 1000
+# Cloudflare's free allowance, in neurons, per day (00:00 UTC). A chapter on the
+# primary model is 250-400 neurons, so ten thousand is 25-40 chapters: the budget
+# refuses work it cannot pay for instead of dying in the middle of one.
+NEURONS_PER_CHAPTER = 400
 DAILY_NEURON_BUDGET = 10000
 _WARN_AT = 0.70
 _STOP_AT = 0.90
@@ -176,7 +185,7 @@ class ModelEntry:
     model: str
     base: str
     key: str
-    max_tokens_floor: int = 0
+    max_tokens: int = 0
     timeout_s: int = DEFAULT_TIMEOUT_S
     extra_body: dict = field(default_factory=dict)
     est_neurons: int = 0
@@ -283,7 +292,7 @@ def _entries() -> list[ModelEntry]:
                 model=model,
                 base=_base_for(provider, single=single),
                 key=_key_for(provider),
-                max_tokens_floor=int(profile.get("min_tokens") or 0),
+                max_tokens=int(profile.get("max_tokens") or 0),
                 timeout_s=int(profile.get("timeout_s") or DEFAULT_TIMEOUT_S),
                 extra_body=dict(profile.get("extra_body") or {}),
                 est_neurons=int(profile.get("est_neurons") or 0),
@@ -527,7 +536,8 @@ def _call(entry: ModelEntry, system: str, messages: list[dict], *, json_mode: bo
         "model": entry.model,
         "messages": ([{"role": "system", "content": system}] if system else []) + messages,
         "temperature": temperature,
-        "max_tokens": max(max_tokens, entry.max_tokens_floor),
+        # the model's own number when it has one, the caller's when it does
+        "max_tokens": entry.max_tokens or max_tokens,
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
@@ -551,7 +561,8 @@ def complete(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout: int = DEFAULT_TIMEOUT_S,
     retries: int = 1,
-) -> str:
+    parse: Callable[[str], Any] | None = None,
+) -> Any:
     """One completion, down the configured chain.
 
     A retryable failure (429, 5xx, a timeout, an empty answer) moves to the next
@@ -559,6 +570,11 @@ def complete(
     model would fail the same way. The error that comes out names every attempt,
     so a 503 reads as "gemini-3.8-flash 503 UNAVAILABLE" and not as a broken
     prompt.
+
+    `parse` is the second half of the same rule: an answer that cannot be parsed
+    is not an answer, and it moves down the chain exactly like an empty one. Left
+    outside the loop it is worse than an empty answer, because the whole chain has
+    already been paid for by the time anyone looks at the text.
     """
     entries = [e for e in _entries() if e.usable]
     if not entries:
@@ -615,12 +631,26 @@ def complete(
                         f"{entry.label} did not answer in {per_call}s", status=0
                     ) from exc
                 pool.shutdown(wait=False)
-                return answer
+                if parse is None:
+                    return answer
+                try:
+                    return parse(answer)
+                except LLMError as exc:
+                    # the model answered and the answer is unusable: same class
+                    # as an empty string, and the next model may do better
+                    last = exc
+                    attempts.append(f"{entry.label} unusable answer: {str(exc)[:120]}")
+                    _log(f"model={entry.label} attempt={attempt + 1} "
+                         f"result=unparseable {str(exc)[:160]}")
+                    break
             except LLMBudgetExhausted:
                 raise
             except LLMHTTPError as exc:
                 last = exc
-                label = f"{entry.label} {exc.status} {exc.provider_status}".strip()
+                # the reason travels with the model name into the job row: a
+                # bare "0" tells an operator nothing about what went wrong
+                reason = "empty answer" if not exc.retry_same else exc.provider_status
+                label = f"{entry.label} {exc.status} {reason}".strip()
                 _log(f"model={entry.label} attempt={attempt + 1} result=error "
                      f"status={exc.status} {exc.provider_status} {str(exc)[:160]}")
                 if label not in attempts:
@@ -668,10 +698,9 @@ def _loads(text: str) -> dict:
 
 
 def complete_json(prompt: str, **kwargs) -> dict:
-    return _loads(complete(prompt, **kwargs))
+    return complete(prompt, parse=_loads, **kwargs)
 
 
 def complete_json_with_model(prompt: str, **kwargs) -> tuple[dict, str]:
     """The answer and the model that gave it, so a chapter records its author."""
-    text = complete(prompt, **kwargs)
-    return _loads(text), used_model()
+    return complete(prompt, parse=_loads, **kwargs), used_model()

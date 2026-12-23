@@ -51,17 +51,20 @@ chat-completions shape), one chain of `provider:model` entries, and no vendor in
 the code:
 
 ```
-FINAL_LLM_MODELS=cloudflare:@cf/qwen/qwen3.8-27b,cloudflare:@cf/zai-org/glm-4.7-flash,gemini:gemini-3.5-flash-lite,gemini:gemini-3.8-flash
+FINAL_LLM_MODELS=cloudflare:@cf/zai-org/glm-4.7-flash,cloudflare:@cf/qwen/qwen3.8-27b,gemini:gemini-3.5-flash-lite,gemini:gemini-3.8-flash
 FINAL_LLM_BASE_URL_CLOUDFLARE=https://api.cloudflare.com/client/v4/accounts/<account>/ai/v1
 FINAL_LLM_API_KEY_CLOUDFLARE=<the key, from the vault>
 FINAL_LLM_API_KEY_GEMINI=<the key, from the vault>
 ```
 
 **The knobs are per model, not per chain**, because the facts are per model and
-they are measured. `MODEL_PROFILES` in `llm.py` carries them: qwen answers in
-25s for 410 neurons with `reasoning_effort: low` and takes 64s at the default
-effort; glm ignores that knob and returns an empty string below 2600 output
-tokens. `FINAL_LLM_MODEL_EXTRA` (JSON keyed by model id) overrides any of it
+they are measured. `MODEL_PROFILES` in `llm.py` carries them, and the numbers decide the order:
+**glm-4.7-flash is primary** - a chapter's three sections in 33s, `finish_reason:
+"stop"`, 114 neurons, no reasoning knob. **qwen3.8-27b is second, the quality
+option**: 1,254 neurons to truncate at 1.5 sections, three empty answers at 526
+each, and its reasoning alone runs 6,000-7,700 characters before the answer
+starts, so it gets 180s and not 90. glm finished a chapter in 33s at 3,500 output
+tokens and returned an empty string below 2,600. `FINAL_LLM_MODEL_EXTRA` (JSON keyed by model id) overrides any of it
 without a deploy. `FINAL_LLM_EXTRA` still applies to the whole chain and is
 merged first, so a model's own measured fact wins over a deployment guess.
 
@@ -72,7 +75,7 @@ watches status codes ships a blank chapter.
 
 **Neurons are money.** Cloudflare bills the free allowance in neurons and reports
 what each call spent; the client counts them as it goes (`NEURONS_PER_CHAPTER =
-1000`, `DAILY_NEURON_BUDGET = 10000`, reset 00:00 UTC). At 70% it logs a warning
+400`, `DAILY_NEURON_BUDGET = 10000`, reset 00:00 UTC). At 70% it logs a warning
 and keeps working; at 90% it refuses to start more work and the job fails with a
 sentence a student can read rather than dying halfway through a chapter. The
 count lives in the process: **a redeploy forgets it**, and the provider's own 429
@@ -240,7 +243,7 @@ renders the booklet, not recalled.
 3. **Environment variables** (`env_prefix="FINAL_"`, so the setting
    `booklet_worker_inline` is `FINAL_BOOKLET_WORKER_INLINE`)
    ```
-   FINAL_LLM_MODELS=cloudflare:@cf/qwen/qwen3.8-27b,gemini:gemini-3.5-flash-lite
+   FINAL_LLM_MODELS=cloudflare:@cf/zai-org/glm-4.7-flash,gemini:gemini-3.5-flash-lite
    FINAL_LLM_API_KEY_CLOUDFLARE=<the key, from the vault>
    FINAL_LLM_API_KEY_GEMINI=<the key, from the vault>
    FINAL_BOOKLET_ENGINE=weasyprint          # or chrome to roll back
