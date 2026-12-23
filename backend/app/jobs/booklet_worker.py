@@ -6,6 +6,20 @@ route queues a row in `booklet_jobs` and returns it; this worker claims the row,
 builds the booklet from the segments already in the database, prints the PDF and
 stores it, and the client polls the same row until it is done.
 
+Two rules this file exists to keep
+---------------------------------
+**No database session is held across a model call.** A model call takes a
+minute, and a connection held for a minute is a connection the pooler has
+already closed: the commit after it then waits for TCP to give up, which is
+minutes of silence with nothing printed. So the build is three phases - read
+what the build needs and close, do the model work with no session at all, open a
+fresh session to write the result - and every write opens its own short one.
+
+**Every write has a statement timeout.** The phases above are the fix; the
+timeout is the belt. `set_config('statement_timeout', ..., true)` is
+transaction-local, so it covers the commit as well as the statement, and it is
+the idiom `app.core.db.student_session` already uses for the same reason.
+
 It runs on the privileged session for the same reason the ingest worker does:
 there is no student on the request, and it must read segments and write a blob
 that belong to whoever asked. `scripts/check_service_key_usage.py` keeps this
@@ -18,11 +32,13 @@ Run:  python -m app.jobs.booklet_worker --once
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 import time
 import traceback
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from sqlalchemy import select, text
@@ -40,6 +56,11 @@ settings = get_settings()
 # One CPU, one booklet at a time: rendering a 1000-page book twice at once is how
 # a free instance runs out of memory.
 POLL_SECONDS = 5
+
+# A statement, or a commit, that needs longer than this is a dead connection and
+# not a slow write. Fifteen seconds is generous for a few thousand rows and
+# nowhere near the minutes a killed socket takes to notice.
+STATEMENT_TIMEOUT_MS = 15_000
 
 BOOKLET_FAILED = (
     "حصلت مشكلة وأنا بجهّز المذكرة، فما اتعملتش. جرّب تاني، ولو كررت نفس المشكلة "
@@ -98,7 +119,21 @@ def reap_stale(session: Session | None = None, *, grace_seconds: int | None = No
 
 
 def _session() -> Session:
-    return _session_factory()()
+    """A session whose statements and commit die in seconds, not minutes.
+
+    `set_config(..., true)` is transaction-local, so the timeout it sets covers
+    the commit of that transaction too: a connection the pooler closed while a
+    model was thinking fails loudly here instead of hanging until the OS gives up.
+    """
+    session = _session_factory()()
+    try:
+        session.execute(
+            text("SELECT set_config('statement_timeout', :ms, true)"),
+            {"ms": str(STATEMENT_TIMEOUT_MS)},
+        )
+    except Exception:  # a pooler that refuses the setting must not stop the job
+        traceback.print_exc()
+    return session
 
 
 def claim() -> BookletJob | None:
@@ -156,23 +191,184 @@ def _student_name(session: Session, profile_id: uuid.UUID) -> str:
     return (row[0] if row and row[0] else "").strip()
 
 
-def _progress(session: Session, job_id: uuid.UUID, *, stage: str, pct: int) -> None:
-    session.execute(
-        text(
-            "UPDATE booklet_jobs SET stage = :stage, progress_pct = :pct, updated_at = now() "
-            "WHERE id = :id"
-        ),
-        {"stage": stage, "pct": pct, "id": job_id},
-    )
-    session.commit()
+# ---------------------------------------------------------------------------
+# Writes. Each one opens its own session, because the caller holds none: the
+# build runs for minutes with no connection checked out, and a progress tick
+# from inside it must not resurrect the session that was closed to make that
+# possible.
+# ---------------------------------------------------------------------------
 
 
-def _fail(session: Session, job: BookletJob, message: str, detail: str | None = None) -> None:
-    job.error = message
-    job.status = "failed"
-    job.stage = "failed"
-    job.result = {"error_detail": (detail or "")[-2000:]}
-    session.commit()
+def _progress(job_id: uuid.UUID, *, stage: str, pct: int) -> None:
+    try:
+        with _session() as session:
+            session.execute(
+                text(
+                    "UPDATE booklet_jobs SET stage = :stage, progress_pct = :pct, "
+                    "updated_at = now() WHERE id = :id"
+                ),
+                {"stage": stage, "pct": pct, "id": job_id},
+            )
+            session.commit()
+    except Exception:
+        # A progress tick is a courtesy to a spinner. It must never fail a job
+        # that is otherwise working.
+        traceback.print_exc()
+
+
+def _fail(job_id: uuid.UUID, message: str, detail: str | None = None) -> None:
+    """Mark the job failed, and say so on stdout first.
+
+    The printed line is not decoration: two stalls tonight printed nothing, and
+    the missing line was the whole cost of finding them.
+    """
+    print(f"booklet job {job_id} FAILED: {message} | {(detail or '')[-500:]}", flush=True)
+    with _session() as session:
+        session.execute(
+            text(
+                "UPDATE booklet_jobs SET status = 'failed', stage = 'failed', "
+                "error = :msg, updated_at = now(), "
+                # merged, not replaced: chapters already written stay in the row
+                # so a retry does not pay for them again
+                "result = COALESCE(result, '{}'::jsonb) || CAST(:result AS jsonb) "
+                "WHERE id = :id"
+            ),
+            {
+                "msg": message,
+                "result": json.dumps({"error_detail": (detail or "")[-2000:]}),
+                "id": job_id,
+            },
+        )
+        session.commit()
+
+
+def _requeue(job_id: uuid.UUID) -> None:
+    with _session() as session:
+        session.execute(
+            text(
+                "UPDATE booklet_jobs SET status = 'queued', stage = 'queued', "
+                "progress_pct = 0, error = NULL, claimed_at = NULL, updated_at = now() "
+                "WHERE id = :id AND status = 'running'"
+            ),
+            {"id": job_id},
+        )
+        session.commit()
+
+
+def _fail_or_requeue(job_id: uuid.UUID, exc: BaseException) -> None:
+    """One attempt died. Retry it in place until max_attempts, then fail it."""
+    with _session() as session:
+        row = session.execute(
+            text("SELECT attempts, max_attempts FROM booklet_jobs WHERE id = :id"),
+            {"id": job_id},
+        ).first()
+    if row is None:
+        print(f"booklet job {job_id} is gone; nothing to retry", flush=True)
+        return
+    attempts, max_attempts = int(row[0] or 0), int(row[1] or 1)
+    if attempts < max_attempts:
+        print(f"booklet job {job_id} attempt {attempts}/{max_attempts} died, "
+              f"back in the queue", flush=True)
+        _requeue(job_id)
+    else:
+        _fail(job_id, BOOKLET_FAILED, f"{type(exc).__name__}: {exc}")
+
+
+def _keep_chapters(job_id: uuid.UUID, chapters: list[dict]) -> None:
+    """A finished chapter goes into the row now, not at the end.
+
+    A quota wall, a redeploy or a crash then resumes the booklet instead of
+    paying for the same chapters twice.
+    """
+    try:
+        with _session() as session:
+            session.execute(
+                text(
+                    "UPDATE booklet_jobs SET updated_at = now(), "
+                    "result = COALESCE(result, '{}'::jsonb) || CAST(:result AS jsonb) "
+                    "WHERE id = :id"
+                ),
+                {"result": json.dumps({"chapters": chapters}), "id": job_id},
+            )
+            session.commit()
+    except Exception:
+        # Losing a checkpoint costs money on a retry; failing the chapter costs
+        # the chapter. The chapter wins.
+        traceback.print_exc()
+
+
+# ---------------------------------------------------------------------------
+# Read phase: everything the build needs, read once, session closed before any
+# model call.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Plan:
+    """The build's inputs as plain values, so nothing outlives the session."""
+
+    job_id: uuid.UUID
+    document_id: uuid.UUID
+    chapter_n: int | None
+    title: str
+    page_count: int
+    student: str
+    segments: list[dict] = field(default_factory=list)
+    brief: dict = field(default_factory=dict)
+    chapters_en: dict[int, str] = field(default_factory=dict)
+    finished: list[dict] = field(default_factory=list)
+    already: list[dict] = field(default_factory=list)
+    problem: tuple[str, str] | None = None
+
+
+def _load(job_id: uuid.UUID) -> _Plan | None:
+    from final_engine import booklet_spec
+
+    with _session() as session:
+        job = session.scalar(select(BookletJob).where(BookletJob.id == job_id))
+        if job is None:
+            return None
+        plan = _Plan(
+            job_id=job_id,
+            document_id=job.document_id,
+            chapter_n=job.chapter_n,
+            title="",
+            page_count=0,
+            student="",
+        )
+        document = session.scalar(select(Document).where(Document.id == job.document_id))
+        if document is None:
+            plan.problem = (BOOKLET_FAILED, "document disappeared")
+            return plan
+        blob = session.scalar(select(DocumentBlob).where(DocumentBlob.id == document.blob_id))
+        if blob is None or blob.extraction_state != "extracted":
+            plan.problem = (BOOKLET_FAILED, "blob is not extracted")
+            return plan
+        segments = _segments(session, blob.id)
+        if not segments:
+            plan.problem = (BOOKLET_FAILED, "no segments")
+            return plan
+
+        params = job.params or {}
+        plan.title = document.title or "مذكرة"
+        plan.page_count = blob.page_count or 0
+        plan.student = _student_name(session, job.student_profile_id)
+        plan.segments = segments
+        plan.chapters_en = {
+            int(k): v for k, v in (params.get("chapters_en") or {}).items() if str(k).isdigit()
+        }
+        plan.brief = booklet_spec.normalize(params.get("brief") or {})
+        # Chapters already written are kept in result.chapters, so a quota wall,
+        # a crash or a redeploy resumes the booklet instead of paying for the
+        # same chapters twice. Chapters that exist as their own rows count too:
+        # a student who built chapter three yesterday must not pay for it again
+        # when he asks for the whole book today.
+        plan.finished = _finished_chapters(session, job)
+        seen = {c.get("n") for c in plan.finished}
+        plan.already = plan.finished + [
+            c for c in ((job.result or {}).get("chapters") or []) if c.get("n") not in seen
+        ]
+        return plan
 
 
 def run_one() -> bool:
@@ -183,153 +379,160 @@ def run_one() -> bool:
     if job is None:
         return False
 
-    session = _session()
+    job_id = job.id
+    print(f"booklet job {job_id} claimed chapter={job.chapter_n} attempts={job.attempts}",
+          flush=True)
     try:
-        document = session.scalar(select(Document).where(Document.id == job.document_id))
-        if document is None:
-            _fail(session, job, BOOKLET_FAILED, "document disappeared")
-            return True
-        blob = session.scalar(select(DocumentBlob).where(DocumentBlob.id == document.blob_id))
-        if blob is None or blob.extraction_state != "extracted":
-            _fail(session, job, BOOKLET_FAILED, "blob is not extracted")
-            return True
-
-        segments = _segments(session, blob.id)
-        if not segments:
-            _fail(session, job, BOOKLET_FAILED, "no segments")
-            return True
-        _progress(session, job.id, stage="building", pct=15)
-
-        # Imported late: the engine is heavy, and a worker that starts fast
-        # answers an empty queue fast.
-        from final_engine import booklet_agent, booklet_render, booklet_spec, llm
-
-        if not llm.configured():
-            _fail(session, job, NO_MODEL, "llm not configured")
-            return True
-
-        params = job.params or {}
-        chapters_en = {
-            int(k): v for k, v in (params.get("chapters_en") or {}).items() if str(k).isdigit()
-        }
-        brief = booklet_spec.normalize(params.get("brief") or {})
-        # Chapters already written are kept in result.chapters, so a quota wall,
-        # a crash or a redeploy resumes the booklet instead of paying for the
-        # same chapters twice. Chapters that exist as their own rows count too:
-        # a student who built chapter three yesterday must not pay for it again
-        # when he asks for the whole book today.
-        finished = _finished_chapters(session, job)
-        seen = {c.get("n") for c in finished}
-        already = finished + [
-            c for c in ((job.result or {}).get("chapters") or []) if c.get("n") not in seen
-        ]
-
-        def keep(chapter: dict) -> None:
-            job.result = {"chapters": already + [chapter]}
-            session.commit()
-
-        # A chapter that cannot finish in a few minutes cannot fail usefully
-        # either: the student is watching a spinner and the row is stuck in
-        # `running`. The deadline is wall clock for the whole chain.
-        deadline = int(getattr(settings, "booklet_deadline_seconds", 240) or 240)
-        print(f"booklet job {job.id} chapter={job.chapter_n} "
-              f"deadline_before={llm.remaining()} deadline_seconds={deadline}", flush=True)
-        llm.start_deadline(deadline)
-        print(f"booklet job {job.id} deadline_after={llm.remaining()}", flush=True)
-        started_build = time.time()
+        _build(job_id)
+    except Exception as exc:  # noqa: BLE001 - a worker must never die on one book
+        # Print before anything else touches the database: if the reason this
+        # blew up is a dead connection, the traceback is the only thing that
+        # will reach the log.
+        traceback.print_exc()
+        print(f"booklet job {job_id} crashed: {type(exc).__name__}: {exc}", flush=True)
         try:
-            model = booklet_agent.build_booklet(
-                segments,
-                brief=brief,
-                title_ar=document.title or "مذكرة",
-                student=_student_name(session, job.student_profile_id),
-                source_pages=blob.page_count or 0,
-                chapters_en=chapters_en,
-                existing=already,
-                chapters=[job.chapter_n] if job.chapter_n else None,
-                on_chapter=keep,
-                on_progress=lambda stage, pct: _progress(session, job.id, stage=stage, pct=pct),
-            )
-        except booklet_agent.NoSuchChapter as exc:
-            # The book has chapters and not this one. The student gets the list.
-            _fail(session, job, str(exc), traceback.format_exc())
-            return True
-        except llm.LLMError as exc:
-            # Every model in the chain failed, or the deadline ran out. The
-            # student gets a sentence; the operator gets the attempts and the
-            # time they took, so "gemini-3.8-flash 503 UNAVAILABLE" is in the row
-            # and not only in the logs.
-            took = round(time.time() - started_build, 1)
-            _fail(session, job, MODEL_UNAVAILABLE, f"{exc} | {took}s of {deadline}s")
-            return True
-        finally:
-            llm.clear_deadline()
-        _progress(session, job.id, stage="rendering", pct=85)
+            _fail_or_requeue(job_id, exc)
+        except Exception:
+            traceback.print_exc()
+    return True
 
-        # to_pdf_balanced picks the engine from configuration and re-renders once
-        # if a page came back mostly empty. The old direct to_pdf() call was
-        # Chrome-only, which on a 512 MB container is a render that cannot run.
-        try:
-            import os
-            import tempfile
 
-            with tempfile.TemporaryDirectory() as tmp:
-                pdf_path = os.path.join(tmp, "booklet.pdf")
-                printable = model
-                if job.chapter_n is not None:
-                    printable = {**model, "scope": "chapter"}
-                rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
-                data = open(pdf_path, "rb").read()
-        except RuntimeError as exc:
-            if "no Chrome" in str(exc) or "weasyprint is not installed" in str(exc):
-                _fail(session, job, NO_ENGINE, str(exc))
-                return True
-            raise
+def _build(job_id: uuid.UUID) -> None:
+    plan = _load(job_id)
+    if plan is None:
+        return
+    if plan.problem is not None:
+        _fail(job_id, *plan.problem)
+        return
 
-        _progress(session, job.id, stage="storing", pct=90)
-        sha = storage.sha256_of(data)
-        key = storage.save_bytes(data, sha, ".pdf")
+    # Imported late: the engine is heavy, and a worker that starts fast answers
+    # an empty queue fast.
+    from final_engine import booklet_agent, booklet_render, llm
 
+    if not llm.configured():
+        _fail(job_id, NO_MODEL, "llm not configured")
+        return
+
+    deadline = int(getattr(settings, "booklet_deadline_seconds", 240) or 240)
+    print(f"booklet job {job_id} chapter={plan.chapter_n} provider={llm.provider_label()} "
+          f"deadline_before={llm.remaining()} deadline_seconds={deadline} "
+          f"neurons_today={llm.neurons_spent()}", flush=True)
+
+    _progress(job_id, stage="building", pct=15)
+    llm.start_deadline(deadline)
+    started_build = time.time()
+    try:
+        # No session is open from here to the end of the render. That is the
+        # point: a minute of model work must not hold a connection.
+        llm.budget_guard()
+        model = booklet_agent.build_booklet(
+            plan.segments,
+            brief=plan.brief,
+            title_ar=plan.title,
+            student=plan.student,
+            source_pages=plan.page_count,
+            chapters_en=plan.chapters_en,
+            existing=plan.already,
+            chapters=[plan.chapter_n] if plan.chapter_n else None,
+            on_chapter=lambda chapter: _keep_chapters(job_id, plan.already + [chapter]),
+            on_progress=lambda stage, pct: _progress(job_id, stage=stage, pct=pct),
+        )
+    except booklet_agent.NoSuchChapter as exc:
+        # The book has chapters and not this one. The student gets the list.
+        _fail(job_id, str(exc), traceback.format_exc())
+        return
+    except llm.LLMBudgetExhausted as exc:
+        # The free allowance for today is gone. The student gets a sentence
+        # about tomorrow, not a stack trace about quota.
+        _fail(job_id, str(exc), "daily neuron budget spent")
+        return
+    except llm.LLMError as exc:
+        # Every model in the chain failed, or the deadline ran out. The student
+        # gets a sentence; the operator gets the attempts and the time they
+        # took, so "cloudflare:@cf/qwen/qwen3.8-27b 429" is in the row and not
+        # only in the logs.
+        took = round(time.time() - started_build, 1)
+        _fail(job_id, MODEL_UNAVAILABLE, f"{exc} | {took}s of {deadline}s")
+        return
+    finally:
+        llm.clear_deadline()
+
+    _progress(job_id, stage="rendering", pct=85)
+
+    # to_pdf_balanced picks the engine from configuration and re-renders once if
+    # a page came back mostly empty. The old direct to_pdf() call was Chrome-only,
+    # which on a 512 MB container is a render that cannot run.
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = os.path.join(tmp, "booklet.pdf")
+            printable = model
+            if plan.chapter_n is not None:
+                printable = {**model, "scope": "chapter"}
+            rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
+            data = open(pdf_path, "rb").read()
+    except RuntimeError as exc:
+        if "no Chrome" in str(exc) or "weasyprint is not installed" in str(exc):
+            _fail(job_id, NO_ENGINE, str(exc))
+            return
+        raise
+
+    _progress(job_id, stage="storing", pct=90)
+    sha = storage.sha256_of(data)
+    key = storage.save_bytes(data, sha, ".pdf")
+
+    # A finished whole book leaves a row per chapter behind, so a later request
+    # for one chapter is a lookup and not a rebuild. Rendered here, outside any
+    # session, for the same reason the model work is.
+    copies = _render_chapter_copies(model, plan.finished) if plan.chapter_n is None else []
+
+    _finish(plan, model, data, sha, key, rendered, copies)
+
+
+def _finish(plan: _Plan, model: dict, data: bytes, sha: str, key: str,
+            rendered: dict, copies: list[dict]) -> None:
+    pages = _pdf_pages(data)
+    result = {
+        "pages": pages,
+        "byte_size": len(data),
+        "sha256": sha,
+        "totals": model.get("totals"),
+        "verification": model.get("verification"),
+        "render_engine": rendered.get("engine"),
+        "page_fills": rendered.get("fills"),
+        "gap_mm": rendered.get("gap_mm"),
+        "models": sorted({c.get("model") for c in (model.get("chapters") or []) if c.get("model")}),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with _session() as session:
+        job = session.scalar(select(BookletJob).where(BookletJob.id == plan.job_id))
+        if job is None:
+            print(f"booklet job {plan.job_id} finished but its row is gone", flush=True)
+            return
         job.pdf_sha256 = sha
         job.pdf_storage_key = key
         job.pdf_byte_size = len(data)
-        job.pages = _pdf_pages(data)
+        job.pages = pages
         job.status = "done"
         job.stage = "done"
         job.progress_pct = 100
         job.error = None
-        job.result = {
-            "pages": job.pages,
-            "byte_size": len(data),
-            "sha256": sha,
-            "totals": model.get("totals"),
-            "verification": model.get("verification"),
-            "render_engine": rendered.get("engine"),
-            "page_fills": rendered.get("fills"),
-            "gap_mm": rendered.get("gap_mm"),
-            "models": sorted({c.get("model") for c in (model.get("chapters") or []) if c.get("model")}),
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        if job.chapter_n is None:
-            # A finished whole book leaves a row per chapter behind, so a later
-            # request for one chapter is a lookup and not a rebuild.
-            _keep_chapter_rows(session, job, document, model, finished)
+        job.result = result
+        if copies:
+            document = session.scalar(select(Document).where(Document.id == plan.document_id))
+            if document is not None:
+                _write_chapter_rows(session, job, document, copies)
         session.commit()
-        return True
-    except Exception as exc:  # noqa: BLE001 - a worker must never die on one book
-        session.rollback()
-        traceback.print_exc()
-        if job.attempts < job.max_attempts:
-            job.status = "queued"
-            job.stage = "queued"
-            job.progress_pct = 0
-            job.error = None
-        else:
-            _fail(session, job, BOOKLET_FAILED, f"{type(exc).__name__}: {exc}")
-        session.commit()
-        return True
-    finally:
-        session.close()
+    print(f"booklet job {plan.job_id} done pages={pages} engine={rendered.get('engine')} "
+          f"neurons_today={_neurons_today()}", flush=True)
+
+
+def _neurons_today() -> int:
+    try:
+        from final_engine import llm
+
+        return llm.neurons_spent()
+    except Exception:
+        return 0
 
 
 def _finished_chapters(session: Session, job: BookletJob) -> list[dict]:
@@ -350,18 +553,16 @@ def _finished_chapters(session: Session, job: BookletJob) -> list[dict]:
     return out
 
 
-def _keep_chapter_rows(
-    session: Session, job: BookletJob, document: Document, model: dict, finished: list[dict]
-) -> None:
-    """Write a done row per chapter the whole-book job just produced.
+def _render_chapter_copies(model: dict, finished: list[dict]) -> list[dict]:
+    """One PDF per chapter the whole-book job just produced. No session open.
 
-    The row carries the chapter's own JSON and its own PDF, because that is what
-    a later single-chapter request reads. A chapter that already had a row is
-    left alone: it was used as input, not rebuilt.
+    Rendering a hundred chapters inside a database transaction is the same
+    defect as the model call inside one, only slower.
     """
-    from final_engine import booklet_render  # imported here: run_one imports it late
+    from final_engine import booklet_render
 
     have = {c.get("n") for c in finished}
+    out = []
     for chapter in model.get("chapters") or []:
         n = chapter.get("n")
         if n in have:
@@ -376,7 +577,29 @@ def _keep_chapter_rows(
             traceback.print_exc()
             continue
         sha = storage.sha256_of(data)
-        key = storage.save_bytes(data, sha, ".pdf")
+        out.append(
+            {
+                "n": n,
+                "chapter": chapter,
+                "sha": sha,
+                "key": storage.save_bytes(data, sha, ".pdf"),
+                "pages": _pdf_pages(data),
+                "bytes": len(data),
+            }
+        )
+    return out
+
+
+def _write_chapter_rows(session: Session, job: BookletJob, document: Document,
+                        copies: list[dict]) -> None:
+    """Write a done row per chapter the whole-book job just produced.
+
+    The row carries the chapter's own JSON and its own PDF, because that is what
+    a later single-chapter request reads. A chapter that already had a row is
+    left alone: it was used as input, not rebuilt.
+    """
+    for copy in copies:
+        n = copy["n"]
         row = session.scalar(
             select(BookletJob).where(
                 BookletJob.document_id == job.document_id, BookletJob.chapter_n == n
@@ -394,12 +617,19 @@ def _keep_chapter_rows(
         row.stage = "done"
         row.progress_pct = 100
         row.error = None
-        row.pdf_sha256 = sha
-        row.pdf_storage_key = key
-        row.pdf_byte_size = len(data)
-        row.pages = _pdf_pages(data)
-        row.result = {"chapter": chapter, "pages": row.pages, "from_whole_book": True}
-    session.commit()
+        row.pdf_sha256 = copy["sha"]
+        row.pdf_storage_key = copy["key"]
+        row.pdf_byte_size = copy["bytes"]
+        row.pages = copy["pages"]
+        row.result = {"chapter": copy["chapter"], "pages": copy["pages"],
+                      "from_whole_book": True}
+
+
+def _keep_chapter_rows(session: Session, job: BookletJob, document: Document,
+                       model: dict, finished: list[dict] | None = None) -> None:
+    """Render and write the per-chapter rows in one call, for callers that have
+    a session already (the worker's own path renders outside one instead)."""
+    _write_chapter_rows(session, job, document, _render_chapter_copies(model, finished or []))
 
 
 def _pdf_pages(data: bytes) -> int:
@@ -425,8 +655,9 @@ def start_inline_worker(poll_seconds: int = POLL_SECONDS) -> "threading.Thread":
         from final_engine import llm as _llm
 
         _llm.validate_config()
+        print(f"booklet models: {_llm.provider_label()}", flush=True)
     except Exception as exc:  # a missing key is not fatal here; the job says so
-        print(f"model config: {exc}")
+        print(f"model config: {exc}", flush=True)
 
     # Boot-time sweep before the first claim: a replaced container is the most
     # common way a row is orphaned, and this catches it in the same second the

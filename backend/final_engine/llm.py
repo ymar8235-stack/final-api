@@ -1,38 +1,48 @@
 """One model call, any provider.
 
-The booklet is written by a model, and the model must be swappable: there is no
-credential yet, and the one that arrives may be Google AI Studio, OpenAI, or a
-local server. So nothing in this package names a provider. It reads four
-settings and speaks the shape those settings imply:
+The booklet is written by a model, and the model must be swappable: the free
+tiers change, the best model changes, and a chain that names one vendor in code
+is a chain that has to be edited on the night the quota runs out. So nothing in
+this package is written against a vendor's SDK. It reads settings and speaks the
+one shape they all speak:
 
-    FINAL_LLM_BASE_URL   the endpoint. That is the whole point of this file.
-    FINAL_LLM_API_KEY    the key
-    FINAL_LLM_MODELS     ordered chain, comma separated; wins over FINAL_LLM_MODEL
-    FINAL_LLM_MODEL      single-model form, kept so nothing already written breaks
-    FINAL_LLM_PROVIDER   only picks the default base URL when none is given
-    FINAL_LLM_EXTRA      JSON object merged into the request body, per provider
+    FINAL_LLM_MODELS           ordered chain: `provider:model,provider:model,...`
+    FINAL_LLM_API_KEY_<PROV>   the key for one provider
+    FINAL_LLM_API_KEY          the key for everything else
+    FINAL_LLM_BASE_URL_<PROV>  the endpoint for one provider
+    FINAL_LLM_BASE_URL         the endpoint, when the chain is one provider
+    FINAL_LLM_PROVIDER         the provider of an entry written without a prefix
+    FINAL_LLM_EXTRA            JSON object merged into every request body
+    FINAL_LLM_MODEL_EXTRA      JSON object of per-model overrides, keyed by model
 
-`FINAL_LLM_EXTRA` exists because providers disagree about the knobs that decide
-whether you get an answer at all: a reasoning model spends its output budget
-thinking and returns an empty string unless you turn it down, and another ignores
-that knob and needs a bigger budget. A generic body merge keeps those facts in
-configuration instead of a branch per vendor, and a malformed value is an error
-at startup rather than a request that quietly behaves as if it were not set.
+One client, one shape: OpenAI's chat-completions. Gemini, Cloudflare Workers AI,
+OpenRouter, Groq and a local server all speak it, so pointing the booklet at a
+different brain is configuration and never a code change.
 
-One client, one shape: OpenAI's chat-completions. Every provider worth using
-speaks it now, Gemini included, through its /v1beta/openai/ endpoint. So pointing
-the booklet at a different brain is a base URL and a key, never a code change,
-and the chain above it does not know or care who is behind the URL.
+**Parameters belong to the model, not to the chain.** The facts that decide
+whether a model answers at all are per-model and measured: a reasoning model
+spends its output budget thinking and returns an empty string unless you turn it
+down, and another ignores that knob and returns an empty string under 2600 output
+tokens. `MODEL_PROFILES` below carries those facts, the chain entry carries the
+rest, and a generic body merge keeps anything new in configuration instead of a
+branch per vendor.
 
 A free tier is not a model, it is a queue. The newest model is the one most
 likely to answer 503 UNAVAILABLE, so the chain is configuration: the first model
 that answers writes the chapter, and the one that did is recorded with the
 chapter. Falling through is not free either - a bad key or a bad prompt fails on
-every model - so only the retryable statuses move down the chain.
+every model - so only the retryable failures move down the chain, and an empty
+answer counts as one of them, because a chain that only watches status codes
+will happily ship a blank chapter.
 
-With no key, `configured()` is False and `complete()` raises LLMNotConfigured.
-Callers turn that into a sentence a student can act on, never into a stack trace
-and never into a booklet written by something else.
+Neurons are money. Cloudflare bills the free allowance in neurons and reports
+what each call spent, so this module counts them as it goes and refuses to start
+work it cannot finish. The count lives in this process: a redeploy forgets it,
+and the provider's own 429 is the backstop when it does.
+
+With no usable entry, `configured()` is False and `complete()` raises
+LLMNotConfigured. Callers turn that into a sentence a student can act on, never
+into a stack trace and never into a booklet written by something else.
 
 Stdlib only (urllib), so this adds no dependency to the API image.
 """
@@ -42,14 +52,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from contextvars import ContextVar
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
+    "cloudflare": "@cf/qwen/qwen3.8-27b",
     "openai": "gpt-4.1-mini",
     "openrouter": "google/gemini-2.5-flash",
     "groq": "llama-3.3-70b-versatile",
@@ -58,16 +72,61 @@ DEFAULT_MODELS = {
 }
 
 # The default base URL per provider, and every one of them is the same protocol.
-# Gemini's own OpenAI-compatible surface means the default provider needs no
-# special case in the code below.
+# Cloudflare's is per account, so it is built from the account id rather than
+# written here; FINAL_LLM_BASE_URL_CLOUDFLARE overrides it outright.
 DEFAULT_BASE = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",
     "openai": "https://api.openai.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
     "together": "https://api.together.xyz/v1",
     "ollama": "http://127.0.0.1:11434/v1",
 }
+
+# What each model needs to answer at all, and what one chapter costs it.
+#
+# Measured on the live endpoint against a 7,000-character Arabic chapter, not
+# guessed: qwen answered in 25.2s for 410 neurons with reasoning turned down and
+# took 64s at the default reasoning effort; glm ignores reasoning_effort and
+# returns an empty string below 2600 output tokens.
+#
+# `min_tokens` is a floor, not a cap: a caller that needs 16384 output tokens for
+# a full chapter JSON still gets them, and a model that needs 3000 to answer at
+# all is never asked for less.
+MODEL_PROFILES: dict[str, dict] = {
+    "@cf/qwen/qwen3.8-27b": {
+        "min_tokens": 3000,
+        "timeout_s": 90,
+        "est_neurons": 410,
+        "extra_body": {"reasoning_effort": "low"},
+    },
+    "@cf/zai-org/glm-4.7-flash": {
+        "min_tokens": 2600,
+        "timeout_s": 120,
+        "est_neurons": 105,
+        "extra_body": {},
+    },
+    "gemini-3.5-flash-lite": {"timeout_s": 60, "est_neurons": 0},
+    "gemini-3.8-flash": {"timeout_s": 60, "est_neurons": 0},
+}
+
+DEFAULT_MAX_TOKENS = 8192
+DEFAULT_TIMEOUT_S = 60
+
+# Cloudflare's free allowance, in neurons, per day (00:00 UTC). A chapter is
+# about 400-1000, so ten thousand is ten chapters: the budget refuses work it
+# cannot pay for instead of dying in the middle of one.
+NEURONS_PER_CHAPTER = 1000
+DAILY_NEURON_BUDGET = 10000
+_WARN_AT = 0.70
+_STOP_AT = 0.90
+
+# The sentence a student reads when the free allowance is gone for the day. Not
+# a stack trace, not "quota exceeded", and not a promise about tomorrow's price.
+BUDGET_SPENT_AR = (
+    "المذكرة وصلت لحد الاستخدام المجاني النهاردة، جرّب تاني بكرة الصبح."
+)
 
 
 class LLMNotConfigured(RuntimeError):
@@ -78,6 +137,10 @@ class LLMError(RuntimeError):
     """The provider answered with an error, or with something we cannot parse."""
 
 
+class LLMBudgetExhausted(LLMError):
+    """Today's free allowance is spent. Carries the student's sentence."""
+
+
 class LLMHTTPError(LLMError):
     """A provider answered with a status. The status decides whether to retry.
 
@@ -86,38 +149,152 @@ class LLMHTTPError(LLMError):
     fails a second time and burns a day's quota doing it.
     """
 
-    def __init__(self, message: str, *, status: int, provider_status: str = ""):
+    def __init__(self, message: str, *, status: int, provider_status: str = "",
+                 retry_same: bool = True):
         super().__init__(message)
         self.status = status
         self.provider_status = provider_status
+        # An empty answer is the model, not the weather: asking the same model
+        # again is a minute of the deadline spent to learn nothing.
+        self.retry_same = retry_same
 
     @property
     def retryable(self) -> bool:
-        # 0 is "no answer": a socket timeout or an unreachable provider. That is
-        # the free tier being busy, not a bad prompt, so it moves down the chain
-        # like a 5xx. Treating it as fatal aborted the whole chain on one slow
-        # call, which is what the log showed.
+        # 0 is "no answer": a socket timeout, an unreachable provider, or an
+        # empty string where a chapter should be. That is the free tier being
+        # busy, not a bad prompt, so it moves down the chain like a 5xx.
+        # Treating it as fatal aborted the whole chain on one slow call, which
+        # is what the log showed.
         return self.status in (0, 429) or 500 <= self.status <= 599
 
 
-def _chain() -> list[str]:
-    """The models to try, in order, from configuration."""
-    provider = (os.environ.get("FINAL_LLM_PROVIDER") or "").strip().lower()
-    raw = (os.environ.get("FINAL_LLM_MODELS") or "").strip()
+@dataclass(frozen=True)
+class ModelEntry:
+    """One rung of the chain: who answers, with which knobs, at what price."""
+
+    provider: str
+    model: str
+    base: str
+    key: str
+    max_tokens_floor: int = 0
+    timeout_s: int = DEFAULT_TIMEOUT_S
+    extra_body: dict = field(default_factory=dict)
+    est_neurons: int = 0
+
+    @property
+    def label(self) -> str:
+        return f"{self.provider}:{self.model}" if self.provider else self.model
+
+    @property
+    def usable(self) -> bool:
+        if not self.base or not self.model:
+            return False
+        return bool(self.key) or self.provider == "ollama"
+
+
+def _env(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def _provider_env(prefix: str, provider: str) -> str:
+    return _env(f"{prefix}_{provider.upper().replace('-', '_')}")
+
+
+def _base_for(provider: str, *, single: bool) -> str:
+    """The endpoint for one provider.
+
+    A per-provider URL always wins. The generic `FINAL_LLM_BASE_URL` applies when
+    the whole chain is one provider, which is how every existing deployment is
+    configured, and never silently points a second provider at the first one's
+    host.
+    """
+    specific = _provider_env("FINAL_LLM_BASE_URL", provider)
+    if specific:
+        return specific
+    generic = _env("FINAL_LLM_BASE_URL")
+    if generic and (single or provider == _env("FINAL_LLM_PROVIDER").lower()):
+        return generic
+    template = DEFAULT_BASE.get(provider, "")
+    if "{account}" in template:
+        account = _provider_env("FINAL_LLM_ACCOUNT", provider) or _env("CLOUDFLARE_ACCOUNT_ID")
+        return template.format(account=account) if account else ""
+    return template
+
+
+def _key_for(provider: str) -> str:
+    return _provider_env("FINAL_LLM_API_KEY", provider) or _env("FINAL_LLM_API_KEY")
+
+
+def _raw_chain() -> list[str]:
+    raw = _env("FINAL_LLM_MODELS")
     if raw:
         chain = [m.strip() for m in raw.split(",") if m.strip()]
         if chain:
             return chain
-    single = (os.environ.get("FINAL_LLM_MODEL") or "").strip()
-    return [single or DEFAULT_MODELS.get(provider, "")]
+    single = _env("FINAL_LLM_MODEL")
+    if single:
+        return [single]
+    provider = _env("FINAL_LLM_PROVIDER").lower()
+    default = DEFAULT_MODELS.get(provider, "")
+    return [default] if default else []
 
 
-def _settings() -> tuple[str, str, str, str]:
-    provider = (os.environ.get("FINAL_LLM_PROVIDER") or "").strip().lower()
-    key = (os.environ.get("FINAL_LLM_API_KEY") or "").strip()
-    model = _chain()[0]
-    base = (os.environ.get("FINAL_LLM_BASE_URL") or "").strip() or DEFAULT_BASE.get(provider, "")
-    return provider, key, model, base
+def _split(raw: str) -> tuple[str, str]:
+    """`cloudflare:@cf/qwen/qwen3.8-27b` -> ("cloudflare", "@cf/qwen/qwen3.8-27b").
+
+    A bare model name takes its provider from FINAL_LLM_PROVIDER. Only a prefix
+    this module knows is treated as a provider, so a model with a colon in its
+    name (`qwen3:8b`) is not read as a provider called qwen3.
+    """
+    provider, sep, model = raw.partition(":")
+    if sep and provider.strip().lower() in DEFAULT_BASE:
+        return provider.strip().lower(), model.strip()
+    return _env("FINAL_LLM_PROVIDER").lower(), raw.strip()
+
+
+def _model_extra() -> dict:
+    """Per-model overrides, keyed by model id. An error when malformed."""
+    raw = _env("FINAL_LLM_MODEL_EXTRA")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LLMError(f"FINAL_LLM_MODEL_EXTRA is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise LLMError("FINAL_LLM_MODEL_EXTRA must be a JSON object keyed by model")
+    return parsed
+
+
+def _entries() -> list[ModelEntry]:
+    """The chain, resolved: provider, endpoint, key and per-model knobs."""
+    raw = _raw_chain()
+    providers = {_split(r)[0] for r in raw}
+    single = len(providers) <= 1
+    overrides = _model_extra()
+    out: list[ModelEntry] = []
+    for item in raw:
+        provider, model = _split(item)
+        profile = dict(MODEL_PROFILES.get(model) or {})
+        profile.update(overrides.get(model) or {})
+        out.append(
+            ModelEntry(
+                provider=provider,
+                model=model,
+                base=_base_for(provider, single=single),
+                key=_key_for(provider),
+                max_tokens_floor=int(profile.get("min_tokens") or 0),
+                timeout_s=int(profile.get("timeout_s") or DEFAULT_TIMEOUT_S),
+                extra_body=dict(profile.get("extra_body") or {}),
+                est_neurons=int(profile.get("est_neurons") or 0),
+            )
+        )
+    return out
+
+
+def _chain() -> list[str]:
+    """The models to try, in order, as labels."""
+    return [e.label for e in _entries()]
 
 
 # Which model answered, per context. Not a module global: two jobs in one worker
@@ -132,7 +309,7 @@ def models() -> list[str]:
 
 def extra_body() -> dict:
     """The configured body overrides. Empty when unset; an error when malformed."""
-    raw = (os.environ.get("FINAL_LLM_EXTRA") or "").strip()
+    raw = _env("FINAL_LLM_EXTRA")
     if not raw:
         return {}
     try:
@@ -147,74 +324,109 @@ def extra_body() -> dict:
 def validate_config() -> None:
     """Fail at startup, not on the first chapter. Called by the worker on boot."""
     extra_body()
+    _model_extra()
+    entries = _entries()
+    for entry in entries:
+        if not entry.usable:
+            print(f"model chain: {entry.label} is not usable "
+                  f"(base={bool(entry.base)} key={bool(entry.key)})", flush=True)
     if not configured():
         raise LLMNotConfigured(
-            "no LLM provider configured: set FINAL_LLM_PROVIDER and FINAL_LLM_API_KEY"
+            "no LLM provider configured: set FINAL_LLM_MODELS and the provider's key"
         )
 
 
 def configured() -> bool:
-    provider, key, model, _ = _settings()
-    if not provider or not model:
+    try:
+        return any(e.usable for e in _entries())
+    except LLMError:
+        # A malformed override is a deployment fault, and validate_config() at
+        # boot is where it is reported with its own name. A caller asking whether
+        # a model is available gets the honest answer: not this one.
         return False
-    if provider == "ollama":
-        return True
-    return bool(key) and bool(_settings()[3])
 
 
 def provider_label() -> str:
-    provider, _, _, _ = _settings()
-    return f"{provider or 'none'}:{'+'.join(_chain()) or '-'}"
-
-
-def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
-    body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=body, method="POST")
-    request.add_header("content-type", "application/json")
-    for name, value in headers.items():
-        request.add_header(name, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:800]
-        raise LLMHTTPError(
-            f"{exc.code} from provider: {detail}",
-            status=exc.code,
-            provider_status=_provider_status(detail),
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise LLMHTTPError(f"provider unreachable: {exc}", status=0) from exc
+        labels = [e.label for e in _entries()]
+    except LLMError:
+        return "misconfigured"
+    return "+".join(labels) or "none"
 
 
-def _provider_status(detail: str) -> str:
-    """Google's own word for it: UNAVAILABLE, RESOURCE_EXHAUSTED, API_KEY_INVALID."""
-    match = re.search(r'"status"\s*:\s*"([A-Z_]+)"', detail or "")
-    return match.group(1) if match else ""
+# --------------------------------------------------------------------------
+# The budget. Deliberately process-wide: it is the day's allowance, not one
+# job's, so every thread and every job in this worker spends from the same
+# count. The per-job state above is ContextVars for the opposite reason.
+# --------------------------------------------------------------------------
+
+_SPENT: dict[str, int] = {}
+_SPENT_LOCK = threading.Lock()
+_WARNED: set[tuple[str, str]] = set()
 
 
+def _today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
 
-def _openai_compatible(system: str, messages: list[dict], *, model: str, json_mode: bool,
-                       temperature: float, max_tokens: int, timeout: int) -> str:
-    _, key, _, base = _settings()
-    url = f"{base.rstrip('/')}/chat/completions"
-    payload: dict = {
-        "model": model,
-        "messages": ([{"role": "system", "content": system}] if system else []) + messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
-    # provider knobs last, so they can override anything above
-    payload.update(extra_body())
-    headers = {"authorization": f"Bearer {key}"} if key else {}
-    data = _post(url, payload, headers, timeout)
-    try:
-        return data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError) as exc:
-        raise LLMError(f"unexpected provider shape: {json.dumps(data)[:400]}") from exc
 
+def neurons_spent() -> int:
+    with _SPENT_LOCK:
+        return _SPENT.get(_today(), 0)
+
+
+def _add_neurons(count: int, *, model: str = "") -> None:
+    if count <= 0:
+        return
+    day = _today()
+    with _SPENT_LOCK:
+        # yesterday's key is dropped rather than carried: the allowance resets
+        # at 00:00 UTC and a number that only grows would stop work forever.
+        for old in [k for k in _SPENT if k != day]:
+            _SPENT.pop(old, None)
+        _SPENT[day] = _SPENT.get(day, 0) + count
+        spent = _SPENT[day]
+        warn = None
+        if DAILY_NEURON_BUDGET > 0:
+            if spent >= _WARN_AT * DAILY_NEURON_BUDGET and (day, "warn") not in _WARNED:
+                _WARNED.add((day, "warn"))
+                warn = f"neurons {spent}/{DAILY_NEURON_BUDGET} (70%): chapters still start"
+            if spent >= _STOP_AT * DAILY_NEURON_BUDGET and (day, "stop") not in _WARNED:
+                _WARNED.add((day, "stop"))
+                warn = f"neurons {spent}/{DAILY_NEURON_BUDGET} (90%): no new chapters today"
+    if warn:
+        print(f"[llm] {warn}" + (f" last={model}" if model else ""), flush=True)
+
+
+def budget_guard() -> None:
+    """Refuse to start work the day's allowance cannot pay for.
+
+    Called before a chapter starts and before every call: a budget that only
+    refuses after the money is spent is a report, not a guard.
+    """
+    if DAILY_NEURON_BUDGET <= 0:
+        return
+    spent = neurons_spent()
+    if spent >= _STOP_AT * DAILY_NEURON_BUDGET:
+        raise LLMBudgetExhausted(BUDGET_SPENT_AR)
+
+
+def reset_budget() -> None:
+    """For tests, and for an operator who knows the allowance was raised."""
+    with _SPENT_LOCK:
+        _SPENT.clear()
+        _WARNED.clear()
+
+
+def _neurons(data: dict) -> int:
+    """What the provider says the call cost, when it says anything."""
+    for path in (("usage", "neurons"), ("usage", "neuron_count"), ("neurons",),
+                 ("result", "neurons"), ("usage", "total_neurons")):
+        node: object = data
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, (int, float)) and node > 0:
+            return int(node)
+    return 0
 
 
 # Per context, not per process. A module global is shared by every job in the
@@ -255,12 +467,79 @@ def _sleep_within_deadline(seconds: float) -> None:
 
 
 def _log(line: str) -> None:
-    """One line per model call, to stdout, because a hung call leaves no trace.
-
-    Temporary: it exists so a job that never returns can be localised to a single
-    call and a single model instead of a stage.
-    """
+    """One line per model call, to stdout, because a hung call leaves no trace."""
     print(f"[llm] {line}", flush=True)
+
+
+def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=body, method="POST")
+    request.add_header("content-type", "application/json")
+    for name, value in headers.items():
+        request.add_header(name, value)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:800]
+        raise LLMHTTPError(
+            f"{exc.code} from provider: {detail}",
+            status=exc.code,
+            provider_status=_provider_status(detail),
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise LLMHTTPError(f"provider unreachable: {exc}", status=0) from exc
+
+
+def _provider_status(detail: str) -> str:
+    """Google's own word for it: UNAVAILABLE, RESOURCE_EXHAUSTED, API_KEY_INVALID."""
+    match = re.search(r'"status"\s*:\s*"([A-Z_]+)"', detail or "")
+    return match.group(1) if match else ""
+
+
+def _answer_text(data: dict, entry: ModelEntry) -> str:
+    """The text of the answer, or an error that says which kind of nothing it was."""
+    try:
+        message = data["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise LLMError(
+            f"unexpected provider shape from {entry.label}: {json.dumps(data)[:400]}"
+        ) from exc
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        # Not an HTTP error, and the trap the chain has to catch: a model that
+        # spent its output tokens thinking answers 200 with an empty string, and
+        # a chain that only watches status codes ships a blank chapter.
+        choices = data.get("choices") or [{}]
+        raise LLMHTTPError(
+            f"{entry.label} returned an empty answer "
+            f"(finish_reason={choices[0].get('finish_reason')!r})",
+            status=0,
+            retry_same=False,
+        )
+    return content
+
+
+def _call(entry: ModelEntry, system: str, messages: list[dict], *, json_mode: bool,
+          temperature: float, max_tokens: int, timeout: int) -> str:
+    url = f"{entry.base.rstrip('/')}/chat/completions"
+    payload: dict = {
+        "model": entry.model,
+        "messages": ([{"role": "system", "content": system}] if system else []) + messages,
+        "temperature": temperature,
+        "max_tokens": max(max_tokens, entry.max_tokens_floor),
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    # configured knobs in two layers: the deployment's, then the model's own,
+    # because the model's own is a measured fact and the deployment's is a guess
+    payload.update(extra_body())
+    payload.update(entry.extra_body)
+    headers = {"authorization": f"Bearer {entry.key}"} if entry.key else {}
+    data = _post(url, payload, headers, timeout)
+    spent = _neurons(data) or (entry.est_neurons if entry.provider == "cloudflare" else 0)
+    _add_neurons(spent, model=entry.label)
+    return _answer_text(data, entry)
 
 
 def complete(
@@ -269,37 +548,39 @@ def complete(
     system: str = "",
     json_mode: bool = True,
     temperature: float = 0.2,
-    max_tokens: int = 8192,
-    timeout: int = 60,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    timeout: int = DEFAULT_TIMEOUT_S,
     retries: int = 1,
 ) -> str:
     """One completion, down the configured chain.
 
-    A retryable failure (429, 5xx, no answer) moves to the next model. A fault in
-    the request or the key stops the chain, because every later model would fail
-    the same way. The error that comes out names every attempt, so a 503 reads as
-    "gemini-3.8-flash 503 UNAVAILABLE" and not as a broken prompt.
+    A retryable failure (429, 5xx, a timeout, an empty answer) moves to the next
+    model. A fault in the request or the key stops the chain, because every later
+    model would fail the same way. The error that comes out names every attempt,
+    so a 503 reads as "gemini-3.8-flash 503 UNAVAILABLE" and not as a broken
+    prompt.
     """
-    if not configured():
+    entries = [e for e in _entries() if e.usable]
+    if not entries:
         raise LLMNotConfigured(
-            "no LLM provider configured: set FINAL_LLM_PROVIDER and FINAL_LLM_API_KEY"
+            "no LLM provider configured: set FINAL_LLM_MODELS and the provider's key"
         )
+    budget_guard()
     messages = [{"role": "user", "content": prompt}]
-    # One transport. A provider that does not speak this shape is not one we
-    # support, and a native client per vendor is how a chain stops being
-    # swappable.
-    call = _openai_compatible
     attempts: list[str] = []
     last: Exception | None = None
-    for model in _chain():
+    for entry in entries:
         left = remaining()
         if left is not None and left <= 5:
             break
+        per_call_cap = entry.timeout_s or timeout
         for attempt in range(retries + 1):
             left = remaining()
             if left is not None and left <= 5:
                 break
-            per_call = timeout if left is None else int(min(timeout, max(10, left)))
+            per_call = per_call_cap if left is None else int(
+                min(per_call_cap, max(10, left))
+            )
             try:
                 # A socket timeout is per read, not per call: a provider that
                 # drips bytes resets it and a job sits in `writing` forever. The
@@ -307,10 +588,10 @@ def complete(
                 # wall and not a hope.
                 pool = ThreadPoolExecutor(max_workers=1)
                 future = pool.submit(
-                    call,
+                    _call,
+                    entry,
                     system,
                     messages,
-                    model=model,
                     json_mode=json_mode,
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -319,24 +600,29 @@ def complete(
                 started = time.time()
                 try:
                     answer = future.result(timeout=per_call + 5)
-                    _USED_MODEL.set(model)
-                    _log(f"model={model} attempt={attempt + 1} timeout={per_call}s "
-                         f"result=ok elapsed={time.time() - started:.1f}s")
+                    _USED_MODEL.set(entry.label)
+                    _log(f"model={entry.label} attempt={attempt + 1} timeout={per_call}s "
+                         f"result=ok elapsed={time.time() - started:.1f}s "
+                         f"neurons={neurons_spent()}")
                 except FutureTimeout as exc:
                     # Do not wait for it: the point of the deadline is that the
                     # job stops waiting. One abandoned thread is cheaper than a
                     # student watching a spinner.
                     pool.shutdown(wait=False)
-                    _log(f"model={model} attempt={attempt + 1} timeout={per_call}s "
+                    _log(f"model={entry.label} attempt={attempt + 1} timeout={per_call}s "
                          f"result=TIMEOUT elapsed={time.time() - started:.1f}s")
-                    raise LLMHTTPError(f"{model} did not answer in {per_call}s", status=0) from exc
+                    raise LLMHTTPError(
+                        f"{entry.label} did not answer in {per_call}s", status=0
+                    ) from exc
                 pool.shutdown(wait=False)
                 return answer
+            except LLMBudgetExhausted:
+                raise
             except LLMHTTPError as exc:
                 last = exc
-                label = f"{model} {exc.status} {exc.provider_status}".strip()
-                _log(f"model={model} attempt={attempt + 1} result=error status={exc.status} "
-                     f"{exc.provider_status}")
+                label = f"{entry.label} {exc.status} {exc.provider_status}".strip()
+                _log(f"model={entry.label} attempt={attempt + 1} result=error "
+                     f"status={exc.status} {exc.provider_status} {str(exc)[:160]}")
                 if label not in attempts:
                     attempts.append(label)
                 if not exc.retryable:
@@ -345,11 +631,14 @@ def complete(
                         status=exc.status,
                         provider_status=exc.provider_status,
                     ) from exc
+                if not exc.retry_same:
+                    # an empty answer is the model, not the weather: move on
+                    break
                 if attempt < retries:
                     _sleep_within_deadline(2 * (attempt + 1))
             except LLMError as exc:
                 last = exc
-                attempts.append(f"{model} {exc}")
+                attempts.append(f"{entry.label} {exc}")
                 if attempt < retries:
                     _sleep_within_deadline(2 * (attempt + 1))
     spent = _DEADLINE_SECONDS.get()

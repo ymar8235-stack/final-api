@@ -46,10 +46,41 @@ cannot see writes a plausible book instead. A chapter that cannot pass
 verification after its repair is **dropped and named** in
 `model.verification.dropped`, not shipped with a claim the book does not carry.
 
-`final_engine/llm.py` is the provider seam. It reads four environment variables
-and speaks Gemini, OpenAI, OpenRouter, Anthropic or a local Ollama. With no key,
-`configured()` is `False`, the API refuses the request, and nothing falls back to
-writing without a model.
+`final_engine/llm.py` is the provider seam. One transport (OpenAI's
+chat-completions shape), one chain of `provider:model` entries, and no vendor in
+the code:
+
+```
+FINAL_LLM_MODELS=cloudflare:@cf/qwen/qwen3.8-27b,cloudflare:@cf/zai-org/glm-4.7-flash,gemini:gemini-3.5-flash-lite,gemini:gemini-3.8-flash
+FINAL_LLM_BASE_URL_CLOUDFLARE=https://api.cloudflare.com/client/v4/accounts/<account>/ai/v1
+FINAL_LLM_API_KEY_CLOUDFLARE=<the key, from the vault>
+FINAL_LLM_API_KEY_GEMINI=<the key, from the vault>
+```
+
+**The knobs are per model, not per chain**, because the facts are per model and
+they are measured. `MODEL_PROFILES` in `llm.py` carries them: qwen answers in
+25s for 410 neurons with `reasoning_effort: low` and takes 64s at the default
+effort; glm ignores that knob and returns an empty string below 2600 output
+tokens. `FINAL_LLM_MODEL_EXTRA` (JSON keyed by model id) overrides any of it
+without a deploy. `FINAL_LLM_EXTRA` still applies to the whole chain and is
+merged first, so a model's own measured fact wins over a deployment guess.
+
+The chain falls through on 429, 5xx, a timeout, **and an empty answer**. The last
+one is not an HTTP error and it is the trap: a reasoning model that spends its
+output budget thinking answers 200 with `content: ""`, and a chain that only
+watches status codes ships a blank chapter.
+
+**Neurons are money.** Cloudflare bills the free allowance in neurons and reports
+what each call spent; the client counts them as it goes (`NEURONS_PER_CHAPTER =
+1000`, `DAILY_NEURON_BUDGET = 10000`, reset 00:00 UTC). At 70% it logs a warning
+and keeps working; at 90% it refuses to start more work and the job fails with a
+sentence a student can read rather than dying halfway through a chapter. The
+count lives in the process: **a redeploy forgets it**, and the provider's own 429
+is the backstop when it does. A durable counter would be a table and a migration;
+it is not in yet.
+
+With no usable entry, `configured()` is `False`, the API refuses the request, and
+nothing falls back to writing without a model.
 
 ## 2. The API
 
@@ -209,9 +240,9 @@ renders the booklet, not recalled.
 3. **Environment variables** (`env_prefix="FINAL_"`, so the setting
    `booklet_worker_inline` is `FINAL_BOOKLET_WORKER_INLINE`)
    ```
-   FINAL_LLM_PROVIDER=gemini
-   FINAL_LLM_API_KEY=<the key, from the vault>
-   FINAL_LLM_MODELS=gemini-3.8-flash,gemini-3.5-flash-lite
+   FINAL_LLM_MODELS=cloudflare:@cf/qwen/qwen3.8-27b,gemini:gemini-3.5-flash-lite
+   FINAL_LLM_API_KEY_CLOUDFLARE=<the key, from the vault>
+   FINAL_LLM_API_KEY_GEMINI=<the key, from the vault>
    FINAL_BOOKLET_ENGINE=weasyprint          # or chrome to roll back
    FINAL_BOOKLET_WORKER_INLINE=true         # no separate worker process needed
    FINAL_STORAGE_BACKEND=postgres           # blob_bytes: the PDF survives a redeploy
@@ -225,7 +256,11 @@ renders the booklet, not recalled.
    python -m app.jobs.booklet_worker --loop
    ```
    Two processes are safe (`claim()` uses `FOR UPDATE SKIP LOCKED`) but not
-   faster: one CPU, one booklet at a time.
+   faster: one CPU, one booklet at a time. The worker holds **no database session
+   across a model call**: it reads what the build needs and closes, thinks with no
+   connection checked out, then opens a fresh session to write. Every write also
+   sets a 15s `statement_timeout`, so a connection the pooler closed while a model
+   was thinking fails loudly in seconds instead of hanging for minutes.
 5. **The migration**
    ```
    alembic upgrade head     # adds booklet_jobs (0010) and its RLS policies
@@ -247,6 +282,8 @@ a person has read one.
   no estimate for a whole book is honest yet.
 - **Migration 0010 has never been applied** to a database. Its SQL and its RLS
   policies are unexercised.
+- **The neuron count is per process.** It resets on a redeploy, so the daily
+  guard is a good citizen, not a hard limit. The provider's 429 is the backstop.
 - **The free tier may not fit a whole book.** Google no longer publishes the
   per-model free requests-per-day for text models; AI Studio's dashboard shows
   the live number, and third-party measurements report figures as low as 20 a

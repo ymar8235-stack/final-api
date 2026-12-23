@@ -154,7 +154,7 @@ def main() -> int:
         return 2
 
     if not llm.configured():
-        print("no model configured: set FINAL_LLM_PROVIDER and FINAL_LLM_API_KEY")
+        print("no model configured: set FINAL_LLM_MODELS and the provider's key")
         print("provider:", llm.provider_label())
         return 2
 

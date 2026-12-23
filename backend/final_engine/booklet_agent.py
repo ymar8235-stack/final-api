@@ -231,7 +231,7 @@ def build_booklet(
     """Run the whole chain over an ingested book and return the booklet model."""
     if not llm.configured():
         raise llm.LLMNotConfigured(
-            "the booklet writer needs a model: set FINAL_LLM_PROVIDER and FINAL_LLM_API_KEY"
+            "the booklet writer needs a model: set FINAL_LLM_MODELS and the provider's key"
         )
     brief = spec.normalize(brief)
     pages_text = pages_from_segments(segments)

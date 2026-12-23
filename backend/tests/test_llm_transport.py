@@ -94,7 +94,7 @@ def test_the_same_call_works_against_two_different_base_urls(monkeypatch, stub_f
     _configure(monkeypatch, base=first.url, models="model-a")
     got_first, model_first = llm.complete_json_with_model("اكتب", temperature=0)
     assert got_first["thesis"] == "من السيرفر الأول"
-    assert model_first == "model-a"
+    assert model_first == "gemini:model-a"
     assert first.seen[0]["payload"]["model"] == "model-a"
     assert first.seen[0]["auth"] == "Bearer test-key"
 
@@ -102,7 +102,7 @@ def test_the_same_call_works_against_two_different_base_urls(monkeypatch, stub_f
     _configure(monkeypatch, base=second.url, models="model-b")
     got_second, model_second = llm.complete_json_with_model("اكتب", temperature=0)
     assert got_second["thesis"] == "من السيرفر التاني"
-    assert model_second == "model-b"
+    assert model_second == "gemini:model-b"
     assert second.seen[0]["payload"]["model"] == "model-b"
 
 
@@ -123,7 +123,8 @@ def test_a_503_falls_through_to_the_next_model(monkeypatch, stub_factory):
     monkeypatch.setattr(llm, "_post", post)
     got, model = llm.complete_json_with_model("اكتب", retries=0)
     assert got["thesis"] == "من التاني"
-    assert model == "lite"
+    # the label names the provider too: two providers can serve the same model id
+    assert model == "gemini:lite"
 
 
 def test_a_401_stops_the_chain(monkeypatch, stub_factory):
@@ -221,8 +222,8 @@ def test_two_jobs_do_not_share_the_model_that_answered(monkeypatch, stub_factory
     for t in threads:
         t.join()
 
-    assert seen["a"] == "model-a"
-    assert seen["b"] == "model-b"
+    assert seen["a"] == "gemini:model-a"
+    assert seen["b"] == "gemini:model-b"
 
 
 def test_a_timeout_is_retryable_and_moves_to_the_next_model(monkeypatch, stub_factory):
@@ -245,7 +246,8 @@ def test_a_timeout_is_retryable_and_moves_to_the_next_model(monkeypatch, stub_fa
     monkeypatch.setattr(llm, "_post", post)
     got, model = llm.complete_json_with_model("اكتب", retries=0)
     assert got["thesis"] == "من التاني"
-    assert model == "lite"
+    # the label names the provider too: two providers can serve the same model id
+    assert model == "gemini:lite"
 
 
 def test_a_backoff_never_outlives_the_budget(monkeypatch):
@@ -259,3 +261,121 @@ def test_a_backoff_never_outlives_the_budget(monkeypatch):
         assert slept and slept[0] <= 60
     finally:
         llm.clear_deadline()
+
+
+# ---------------------------------------------------------------------------
+# Parameters belong to the model, not to the chain.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _fresh_budget():
+    """The neuron count is process-wide on purpose; a test must not inherit one."""
+    llm.reset_budget()
+    yield
+    llm.reset_budget()
+
+
+def test_an_empty_answer_falls_through_to_the_next_model(monkeypatch, stub_factory):
+    """A 200 with an empty string is not an error, and it is the trap.
+
+    A reasoning model that spends its output budget thinking answers with
+    `choices[0].message.content == ""`. A chain that only watches status codes
+    returns that empty string, `_loads` fails on it, and the chapter is lost with
+    "no JSON object in the answer" - which looks like a prompt problem. It has to
+    move down the chain instead.
+    """
+    blank = stub_factory(answer=None)
+    blank.answer = None  # json.dumps(None) is "null", still not an object
+    alive = stub_factory(answer={"thesis": "من التاني"})
+    _configure(monkeypatch, base=blank.url, models="blank,lite")
+
+    original_post = llm._post
+
+    def post(url, payload, headers, timeout):
+        if "blank" in json.dumps(payload):
+            return {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+        return original_post(alive.url + "/chat/completions", payload, headers, timeout)
+
+    monkeypatch.setattr(llm, "_post", post)
+    got, model = llm.complete_json_with_model("اكتب", retries=1)
+    assert got["thesis"] == "من التاني"
+    assert model == "gemini:lite"
+    assert blank.seen == []  # never even asked: the empty answer moved on at once
+
+
+def test_each_model_in_the_chain_carries_its_own_parameters(monkeypatch, stub_factory):
+    """qwen needs reasoning turned down; gemini has no such knob.
+
+    One FINAL_LLM_EXTRA for the whole chain cannot express that, so the knobs
+    live on the entry: provider, endpoint, key, token floor and timeout.
+    """
+    qwen = stub_factory(answer={"thesis": "من qwen"})
+    gemini = stub_factory(answer={"thesis": "من gemini"})
+    monkeypatch.setenv(
+        "FINAL_LLM_MODELS", "cloudflare:@cf/qwen/qwen3.8-27b,gemini:gemini-3.5-flash-lite"
+    )
+    monkeypatch.setenv("FINAL_LLM_BASE_URL_CLOUDFLARE", qwen.url)
+    monkeypatch.setenv("FINAL_LLM_API_KEY_CLOUDFLARE", "cf-key")
+    monkeypatch.setenv("FINAL_LLM_BASE_URL_GEMINI", gemini.url)
+    monkeypatch.setenv("FINAL_LLM_API_KEY_GEMINI", "gm-key")
+    monkeypatch.setenv("FINAL_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("FINAL_LLM_EXTRA", '{"reasoning_effort":"high"}')
+
+    # the write step asks for a lot of output tokens; the model's floor is a
+    # floor, never a cap that would truncate the chapter
+    llm.complete_json("اكتب", max_tokens=16384, retries=0)
+
+    sent = qwen.seen[0]
+    assert sent["payload"]["model"] == "@cf/qwen/qwen3.8-27b"
+    assert sent["payload"]["reasoning_effort"] == "low"  # the model's fact wins
+    assert sent["payload"]["max_tokens"] == 16384
+    assert sent["auth"] == "Bearer cf-key"
+
+    # and the second provider is untouched by the first one's settings
+    assert gemini.seen == []
+
+
+def test_a_model_that_needs_a_floor_gets_one(monkeypatch, stub_factory):
+    stub = stub_factory(answer={"thesis": "x"})
+    monkeypatch.setenv("FINAL_LLM_MODELS", "cloudflare:@cf/zai-org/glm-4.7-flash")
+    monkeypatch.setenv("FINAL_LLM_BASE_URL_CLOUDFLARE", stub.url)
+    monkeypatch.setenv("FINAL_LLM_API_KEY_CLOUDFLARE", "cf-key")
+
+    # below 2600 output tokens glm returns an empty string, so the floor applies
+    # even when the caller asks for less
+    llm.complete_json("اكتب", max_tokens=1000, retries=0)
+    assert stub.seen[0]["payload"]["max_tokens"] == 2600
+
+
+def test_the_budget_refuses_to_start_a_chapter_it_cannot_pay_for():
+    llm._add_neurons(9000)  # 90% of 10,000
+    with pytest.raises(llm.LLMBudgetExhausted) as caught:
+        llm.budget_guard()
+    # a sentence a student can read, not a stack trace about quota
+    assert "بكرة الصبح" in str(caught.value)
+
+
+def test_a_busy_day_warns_at_seventy_percent_and_keeps_working(capsys):
+    llm._add_neurons(7000)
+    llm.budget_guard()  # does not raise
+    assert "70%" in capsys.readouterr().out
+
+
+def test_neurons_are_counted_from_what_the_provider_reports(monkeypatch, stub_factory):
+    stub = stub_factory(answer={"thesis": "x"})
+    stub.answer = {"thesis": "x"}
+    _configure(monkeypatch, base=stub.url, models="cloudflare:@cf/qwen/qwen3.8-27b")
+    monkeypatch.setenv("FINAL_LLM_API_KEY_CLOUDFLARE", "cf-key")
+    monkeypatch.setenv("FINAL_LLM_BASE_URL_CLOUDFLARE", stub.url)
+
+    original_post = llm._post
+
+    def post(url, payload, headers, timeout):
+        data = original_post(url, payload, headers, timeout)
+        data["usage"] = {"neurons": 410}
+        return data
+
+    monkeypatch.setattr(llm, "_post", post)
+    llm.complete_json("اكتب", retries=0)
+    assert llm.neurons_spent() == 410
