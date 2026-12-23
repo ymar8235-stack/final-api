@@ -237,6 +237,15 @@ def remaining() -> float | None:
     return None if deadline is None else deadline - time.time()
 
 
+def _log(line: str) -> None:
+    """One line per model call, to stdout, because a hung call leaves no trace.
+
+    Temporary: it exists so a job that never returns can be localised to a single
+    call and a single model instead of a stage.
+    """
+    print(f"[llm] {line}", flush=True)
+
+
 def complete(
     prompt: str,
     *,
@@ -290,20 +299,27 @@ def complete(
                     max_tokens=max_tokens,
                     timeout=per_call,
                 )
+                started = time.time()
                 try:
                     answer = future.result(timeout=per_call + 5)
                     _USED_MODEL.set(model)
+                    _log(f"model={model} attempt={attempt + 1} timeout={per_call}s "
+                         f"result=ok elapsed={time.time() - started:.1f}s")
                 except FutureTimeout as exc:
                     # Do not wait for it: the point of the deadline is that the
                     # job stops waiting. One abandoned thread is cheaper than a
                     # student watching a spinner.
                     pool.shutdown(wait=False)
+                    _log(f"model={model} attempt={attempt + 1} timeout={per_call}s "
+                         f"result=TIMEOUT elapsed={time.time() - started:.1f}s")
                     raise LLMHTTPError(f"{model} did not answer in {per_call}s", status=0) from exc
                 pool.shutdown(wait=False)
                 return answer
             except LLMHTTPError as exc:
                 last = exc
                 label = f"{model} {exc.status} {exc.provider_status}".strip()
+                _log(f"model={model} attempt={attempt + 1} result=error status={exc.status} "
+                     f"{exc.provider_status}")
                 if label not in attempts:
                     attempts.append(label)
                 if not exc.retryable:

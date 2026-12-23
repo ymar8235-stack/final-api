@@ -232,7 +232,10 @@ def run_one() -> bool:
         # either: the student is watching a spinner and the row is stuck in
         # `running`. The deadline is wall clock for the whole chain.
         deadline = int(getattr(settings, "booklet_deadline_seconds", 240) or 240)
+        print(f"booklet job {job.id} chapter={job.chapter_n} "
+              f"deadline_before={llm.remaining()} deadline_seconds={deadline}", flush=True)
         llm.start_deadline(deadline)
+        print(f"booklet job {job.id} deadline_after={llm.remaining()}", flush=True)
         started_build = time.time()
         try:
             model = booklet_agent.build_booklet(
