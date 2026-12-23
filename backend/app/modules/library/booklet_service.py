@@ -120,17 +120,43 @@ def request(
     if job.status == "done" and not regenerate:
         return job, False
 
-    # failed, or a done job the caller asked to rebuild
-    job.status = "queued"
-    job.stage = "queued"
-    job.progress_pct = 0
-    job.error = None
-    job.attempts = 0
+    # failed, or a done job the caller asked to rebuild. The student role cannot
+    # UPDATE this table by design, so the requeue happens on the privileged
+    # session and the caller's session only reads the result back.
     if params:
         job.params = params
-    db.commit()
+        db.commit()
+    _requeue_privileged(job.id)
     db.refresh(job)
     return job, True
+
+
+def _requeue_privileged(job_id: uuid.UUID) -> None:
+    """Put a failed or finished job back in the queue, on the privileged session.
+
+    Deliberately not a grant to the student role. `0010` gives `authenticated`
+    SELECT and INSERT only, because a client that could UPDATE this row could
+    claim its booklet was finished and point `pdf_storage_key` anywhere. The
+    requeue is ours to do, not theirs: the router has already proved the document
+    belongs to the caller, and this touches one row by id.
+    """
+    from sqlalchemy import text as sql_text
+
+    from app.core.db import _session_factory
+
+    session = _session_factory()()
+    try:
+        session.execute(
+            sql_text(
+                "UPDATE booklet_jobs SET status = 'queued', stage = 'queued', "
+                "progress_pct = 0, error = NULL, attempts = 0, claimed_at = NULL, "
+                "updated_at = now() WHERE id = :id"
+            ),
+            {"id": job_id},
+        )
+        session.commit()
+    finally:
+        session.close()
 
 
 def ready_for(db: Session, document_id: uuid.UUID) -> tuple[int, bool]:

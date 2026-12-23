@@ -315,14 +315,27 @@ def create_booklet(
     numbers that point at pages nobody read.
     """
     document = door.get_document(db, document_id)
-    job, fresh = booklet_service.request(
-        db,
-        document,
-        regenerate=bool(body and body.regenerate),
-        chapter=(body.chapter if body else None),
-        chapters_en=(body.chapters_en if body else None),
-        brief=(body.brief if body else None),
-    )
+    try:
+        job, fresh = booklet_service.request(
+            db,
+            document,
+            regenerate=bool(body and body.regenerate),
+            chapter=(body.chapter if body else None),
+            chapters_en=(body.chapters_en if body else None),
+            brief=(body.brief if body else None),
+        )
+    except (Conflict, Unavailable):
+        raise
+    except Exception as exc:  # noqa: BLE001 - a student must not read a traceback
+        # Whatever went wrong, the student gets a sentence and the log keeps the
+        # detail. A bare 500 is the failure mode this replaces.
+        import traceback as _tb
+
+        _tb.print_exc()
+        raise Unavailable(
+            "حصلت مشكلة وإحنا بنطلب المذكرة، فما اتعملتش. جرّب تاني، ولو كررت "
+            "نفس المشكلة قول لنا."
+        ) from exc
     return _booklet_out(job, reused=not fresh)
 
 

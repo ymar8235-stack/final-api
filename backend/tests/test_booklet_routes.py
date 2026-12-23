@@ -172,3 +172,63 @@ def test_the_reaper_returns_how_many_it_freed_and_commits():
     assert session.committed is True
     assert session.params["secs"] == 300
     assert session.params["msg"]
+
+
+class FakeSession:
+    def __init__(self, scalar_values=()):
+        self._values = list(scalar_values)
+        self.added = []
+        self.commits = 0
+
+    def scalar(self, query):
+        return self._values.pop(0) if self._values else None
+
+    def add(self, row):
+        self.added.append(row)
+
+    def commit(self):
+        self.commits += 1
+
+    def refresh(self, row):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_a_failed_job_can_be_requeued_without_the_student_role(monkeypatch):
+    """The student role has SELECT and INSERT only, by design.
+
+    `0010` refuses UPDATE to `authenticated` so a client cannot claim its booklet
+    is finished. The requeue therefore happens on the privileged session, and
+    this asserts the service takes that path instead of writing the row itself.
+    """
+    from final_engine import llm
+    from app.modules.library import booklet_service
+
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    called = {}
+    monkeypatch.setattr(booklet_service, "_requeue_privileged",
+                        lambda job_id: called.setdefault("id", job_id))
+
+    class Blob:
+        extraction_state = "extracted"
+
+    document = type("Doc", (), {})()
+    document.id = uuid.uuid4()
+    document.student_profile_id = uuid.uuid4()
+    document.blob_id = uuid.uuid4()
+
+    failed = Job()
+    failed.status = "failed"
+    failed.error = "old"
+
+    session = FakeSession(scalar_values=[Blob(), failed])
+    job, fresh = booklet_service.request(session, document, chapter=1)
+
+    assert fresh is True
+    assert called["id"] == failed.id
+    assert job is failed
