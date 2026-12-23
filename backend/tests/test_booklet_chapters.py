@@ -333,3 +333,36 @@ def test_a_job_without_a_stored_chapter_has_no_payload():
     job = type("Job", (), {})()
     job.result = {"pages": 3}
     assert booklet_service.chapter_payload(job, uuid.uuid4()) is None
+
+
+def test_a_book_with_no_detectable_chapters_becomes_one_span(monkeypatch):
+    """Most Arabic textbooks have no clean numbered headings.
+
+    A student who uploads one should get a summary of the book, not «no chapter
+    of [1] in this book» in a log.
+    """
+    calls = _stub(monkeypatch)
+    flat = [
+        {"page": 1, "kind": "paragraph", "text": "المحاسبة هي عملية تنظيم وتحليل وإيصال المعلومات المالية.",
+         "bbox": [10, 10, 500, 30], "reading_order": 1, "heading_level": None, "block_id": "a"},
+        {"page": 2, "kind": "paragraph", "text": "يجب تسجيل الإيرادات عند اكتسابها والرصيد الطبيعي للأصول مدين.",
+         "bbox": [10, 10, 500, 30], "reading_order": 1, "heading_level": None, "block_id": "b"},
+    ]
+    model = booklet_agent.build_booklet(
+        flat, brief=dict(BRIEF), title_ar="كتاب بلا فصول",
+        student="أحمد عمار", source_pages=2, chapters=[1],
+    )
+    assert len(model["chapters"]) == 1
+    assert calls["written"] == [1]
+
+
+def test_asking_for_a_chapter_the_book_does_not_have_names_the_ones_it_has(monkeypatch):
+    _stub(monkeypatch)
+    with pytest.raises(booklet_agent.NoSuchChapter) as caught:
+        booklet_agent.build_booklet(
+            SEGMENTS, brief=dict(BRIEF), title_ar="كتاب",
+            student="أحمد عمار", source_pages=6, chapters=[9],
+        )
+    message = str(caught.value)
+    assert "مفيش فصل 9" in message
+    assert "1" in message and "2" in message

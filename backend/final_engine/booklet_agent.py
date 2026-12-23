@@ -33,6 +33,21 @@ from . import llm
 
 Progress = Callable[[str, int], None]
 
+
+class NoSuchChapter(ValueError):
+    """The book has chapters, and not the one that was asked for.
+
+    Carries a sentence a student can read and act on: a bare ValueError from the
+    engine reaching the worker is a traceback in a log and nothing a person can
+    use.
+    """
+
+    def __init__(self, wanted: int, available: list[int]):
+        self.wanted = wanted
+        self.available = available
+        names = "، ".join(str(n) for n in available)
+        super().__init__(f"الكتاب ده فيه فصول {names}، مفيش فصل {wanted}.")
+
 # How much of a chapter goes into one prompt. Gemini Flash handles far more, but
 # a smaller, well-marked window keeps the model's attention on the page it is
 # citing instead of the middle of a 200-page chapter.
@@ -221,13 +236,28 @@ def build_booklet(
     brief = spec.normalize(brief)
     pages_text = pages_from_segments(segments)
     spans = extract.chapter_spans(segments)
+    if not spans:
+        # Most Arabic textbooks will not have clean numbered headings, and a
+        # student who uploads one should still get a summary of the book rather
+        # than an error. One span, numbered 1, titled from the document.
+        pages = [s.get("page") or 1 for s in segments] or [1]
+        spans = [
+            {
+                "n": 1,
+                "title_ar": title_ar,
+                "page": min(pages),
+                "page_end": max(pages),
+                "whole_book": True,
+            }
+        ]
     if chapters:
         # Chapter on demand is the default shape: a student asks for the chapter
         # he is studying, which is two or three requests and fits any quota.
         wanted = {int(n) for n in chapters}
-        spans = [s for s in spans if s["n"] in wanted]
-        if not spans:
-            raise ValueError(f"no chapter of {sorted(wanted)} in this book")
+        chosen = [s for s in spans if s["n"] in wanted]
+        if not chosen:
+            raise NoSuchChapter(sorted(wanted)[0], [s["n"] for s in spans])
+        spans = chosen
     if max_chapters:
         spans = spans[:max_chapters]
     brief["chapters"] = len(spans)

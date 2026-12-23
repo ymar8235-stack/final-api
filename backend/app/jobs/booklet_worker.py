@@ -247,6 +247,10 @@ def run_one() -> bool:
                 on_chapter=keep,
                 on_progress=lambda stage, pct: _progress(session, job.id, stage=stage, pct=pct),
             )
+        except booklet_agent.NoSuchChapter as exc:
+            # The book has chapters and not this one. The student gets the list.
+            _fail(session, job, str(exc), traceback.format_exc())
+            return True
         except llm.LLMError as exc:
             # Every model in the chain failed, or the deadline ran out. The
             # student gets a sentence; the operator gets the attempts and the
