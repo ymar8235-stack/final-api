@@ -37,6 +37,13 @@ def create_app() -> FastAPI:
 
         app.include_router(demo_router)
 
+    # The booklet queue is drained in-process when no separate worker runs. Off by
+    # default, because a laptop and a test run should not start a poller.
+    if settings.booklet_worker_inline:
+        from app.jobs.booklet_worker import start_inline_worker
+
+        start_inline_worker()
+
     @app.get("/health", tags=["ops"])
     def health() -> dict[str, str]:
         return {"status": "ok", "env": settings.env}

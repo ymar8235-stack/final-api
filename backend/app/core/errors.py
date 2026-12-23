@@ -37,6 +37,13 @@ class Unauthorized(AppError):
     status_code = status.HTTP_401_UNAUTHORIZED
 
 
+class Unavailable(AppError):
+    """The service is up and the feature is not ready to serve. Not the caller's fault."""
+
+    code = "unavailable"
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+
 class ValidationFailed(AppError):
     code = "validation_failed"
     status_code = 422

@@ -26,6 +26,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     Numeric,
@@ -342,4 +343,83 @@ class BlobBytes(Base):
     byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class BookletJob(Base):
+    """One generated مذكرة for one document.
+
+    A booklet is minutes of work for a big book and it holds the whole document
+    while it renders, so it runs in a worker and the API only ever reads this
+    row. Keyed by document rather than by blob because the cover carries the
+    student's name: the same book for two students is two booklets.
+
+    Idempotency is `(document_id, chapter_n)`: asking for the same chapter twice
+    returns this row, a failed one is retried in place, and `regenerate` puts a
+    finished one back in the queue. `chapter_n` NULL is the whole-book job.
+
+    Two partial unique indexes rather than one composite, because Postgres treats
+    NULLs as distinct and a plain `UNIQUE (document_id, chapter_n)` would happily
+    create two whole-book rows for the same document.
+    """
+
+    __tablename__ = "booklet_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','done','failed')", name="ck_booklet_jobs_status"
+        ),
+        CheckConstraint(
+            "progress_pct >= 0 AND progress_pct <= 100", name="ck_booklet_jobs_progress"
+        ),
+        CheckConstraint(
+            "chapter_n IS NULL OR chapter_n >= 1", name="ck_booklet_jobs_chapter"
+        ),
+        Index(
+            "uq_booklet_jobs_document_chapter",
+            "document_id",
+            "chapter_n",
+            unique=True,
+            postgresql_where=text("chapter_n IS NOT NULL"),
+        ),
+        Index(
+            "uq_booklet_jobs_document_whole",
+            "document_id",
+            unique=True,
+            postgresql_where=text("chapter_n IS NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    # NULL means the whole book; 3 means chapter three on its own.
+    chapter_n: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    student_profile_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("student_profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="queued")
+    # Human-readable step, finer than status: queued, reading, building,
+    # rendering, storing, done. The client shows this while progress_pct moves.
+    stage: Mapped[str] = mapped_column(String(20), nullable=False, server_default="queued")
+    progress_pct: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="2")
+    error: Mapped[str | None] = mapped_column(Text)
+    result: Mapped[dict | None] = mapped_column(JSONB)
+    # Caller-supplied options kept verbatim: the English chapter titles when the
+    # caller knows them, so a retry renders the same booklet.
+    params: Mapped[dict | None] = mapped_column(JSONB)
+    pdf_sha256: Mapped[str | None] = mapped_column(String(64))
+    pdf_storage_key: Mapped[str | None] = mapped_column(Text)
+    pdf_byte_size: Mapped[int | None] = mapped_column(BigInteger)
+    pages: Mapped[int | None] = mapped_column(Integer)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

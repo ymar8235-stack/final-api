@@ -1,0 +1,327 @@
+"""The booklet pipeline, tested without a database and without a model.
+
+Everything here is the part that has to be right before a key exists: the brief
+schema, the chapter skeleton read from stored segments, the verifier that decides
+whether a written chapter may ship, and the renderer's ability to draw a written
+chapter. The model call itself is the one thing these tests do not exercise, by
+design: there is no key yet, and a test that needs one would be skipped exactly
+when it matters.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from final_engine import booklet, booklet_render, booklet_spec, booklet_verify, llm
+
+PAGES = {
+    3: "المحاسبة هي عملية تنظيم وتحليل وإيصال المعلومات المالية المستخدمة في صنع القرار. "
+       "تبلغ قيمة الأصل 13005 دولارات في الميزانية.",
+    4: "يجب تسجيل الإيرادات عند اكتسابها. الرصيد الطبيعي للأصول مدين.",
+}
+
+
+def written_chapter(**overrides) -> dict:
+    chapter = {
+        "n": 1,
+        "title_ar": "دور المحاسبة في المجتمع",
+        "page_start": 3,
+        "page_end": 4,
+        "intro": "الفصل ده بيشرح يعني إيه محاسبة، وليه كل شركة محتاجة حد يفهم أرقامها. "
+                 "وبيوضح إزاي تتسجل العملية من أولها لآخرها.",
+        "sections": [
+            {
+                "title": "تعريف المحاسبة",
+                "page": 3,
+                "explanation": ["المحاسبة هي الطريقة اللي بتتحول بيها العمليات المالية لمعلومات تنفع القرار."],
+                "example": {"prompt": "اشترت بضاعة بـ 13005 وباعتها بـ 18000", "steps": ["الإيراد 18000"],
+                            "result": "الربح 4995", "page": 3},
+                "table": None,
+            }
+        ],
+        "points": [{"text": "المحاسبة بتوصل المعلومة المالية لمين بياخد القرار.", "page": 3}],
+        "definitions": [{"term": "المحاسبة", "text": "عملية تنظيم وتحليل وإيصال المعلومات المالية.", "page": 3}],
+        "questions": [
+            {"q": "ليه بنسجل الإيراد وقت اكتسابه؟", "a": "عشان المقابلة بين الإيراد والمصروف.",
+             "page": 4, "kind": "short"},
+            {"q": "إيه الرصيد الطبيعي للأصول؟", "a": "مدين.", "page": 4, "kind": "short"},
+        ],
+    }
+    chapter.update(overrides)
+    return chapter
+
+
+# --------------------------------------------------------------------------
+# The brief
+
+
+def test_brief_fills_defaults_and_clamps():
+    brief = booklet_spec.normalize({"pages": 400, "depth": "نون", "emphasis": "أ، ب"})
+    assert brief["pages"] == booklet_spec.MAX_PAGES
+    assert brief["depth"] == "medium"
+    assert brief["emphasis"] == ["أ", "ب"]
+    assert brief["questions_per_chapter"] == booklet_spec.BRIEF_DEFAULTS["questions_per_chapter"]
+
+
+def test_brief_text_carries_what_the_writer_must_follow():
+    text = booklet_spec.brief_text(
+        {"goal": "امتحان بكرة", "pages": 12, "questions_per_chapter": 4, "exam_focus": True,
+         "skip": ["الفصل الأخير"]}
+    )
+    assert "امتحان بكرة" in text
+    assert "١٢" in text or "12" in text
+    assert "4 سؤالًا" in text
+    assert "الفصل الأخير" in text
+
+
+def test_the_default_brief_is_his_booklet_shape():
+    """A student who says nothing gets the booklet he already approved."""
+    brief = booklet_spec.normalize(None)
+    assert brief["pages"] == 0, "auto size until the book's chapters are known"
+    assert brief["depth"] == "medium"
+    assert brief["examples"] and brief["tables"] and brief["questions"]
+    assert brief["questions_per_chapter"] >= 10
+    text = booklet_spec.brief_text(brief)
+    assert "شرح" in text and "مثال محلول" in text
+    assert "أسئلة في آخر الفصل" in text
+    # and a book of 16 chapters sizes itself inside the range he accepts
+    sized = booklet_spec.resolve_pages(brief, 16)
+    assert 24 <= sized["pages"] <= booklet_spec.MAX_PAGES
+    assert sized["pages"] >= 6 * 16 or sized["pages"] == booklet_spec.MAX_PAGES
+
+
+# --------------------------------------------------------------------------
+# The chapter skeleton, from the rows the database actually stores
+
+
+def test_chapter_spans_read_headings_without_section_titles():
+    rows = [
+        {"page": 1, "kind": "heading", "text": "المحاسبة المالية", "heading_level": 1},
+        {"page": 2, "kind": "heading", "text": "1: دور المحاسبة في المجتمع", "heading_level": 1},
+        {"page": 2, "kind": "heading", "text": "1.0: مقدمة", "heading_level": 3},
+        {"page": 58, "kind": "heading", "text": "2: مقدمة إلى البيانات المالية", "heading_level": 1},
+        {"page": 90, "kind": "paragraph", "text": "نص", "heading_level": None},
+    ]
+    spans = booklet.chapter_spans(rows)
+    assert [(s["n"], s["page"], s["page_end"]) for s in spans] == [(1, 2, 57), (2, 58, 90)]
+    assert spans[0]["title_ar"] == "دور المحاسبة في المجتمع"
+
+
+# --------------------------------------------------------------------------
+# The verifier: the gate
+
+
+def test_a_grounded_chapter_passes():
+    report = booklet_verify.verify_chapter(
+        written_chapter(), pages_text=PAGES, source_pages=1008,
+        brief=booklet_spec.normalize({"questions_per_chapter": 2}),
+    )
+    assert report["ok"], report["failures"]
+
+
+@pytest.mark.parametrize(
+    "overrides, code",
+    [
+        ({"sections": [{"title": "ق", "page": 999, "explanation": ["شرح"]}]}, "page_range"),
+        ({"points": [{"text": "الكتاب بيقول «جملة مش موجودة في أي صفحة» هنا.", "page": 3}]}, "quote"),
+        ({"points": [{"text": "قيمة الأصل 99999 دولار.", "page": 3}]}, "number"),
+        ({"questions": [{"q": "س؟", "a": "", "page": 4, "kind": "short"}]}, "empty"),
+        ({"intro": "سطر."}, "length"),
+        ({"sections": [{"title": "ق", "page": 3, "explanation": []}]}, "empty"),
+    ],
+)
+def test_the_verifier_catches_what_a_writer_gets_wrong(overrides, code):
+    chapter = written_chapter(**overrides)
+    report = booklet_verify.verify_chapter(
+        chapter, pages_text=PAGES, source_pages=1008,
+        brief=booklet_spec.normalize({"questions_per_chapter": 0}),
+    )
+    assert not report["ok"]
+    assert code in {f["code"] for f in report["failures"]}
+
+
+def test_a_repeated_question_is_caught():
+    q = {"q": "نفس السؤال؟", "a": "نفس الإجابة.", "page": 4, "kind": "short"}
+    report = booklet_verify.verify_chapter(
+        written_chapter(questions=[q, dict(q)]), pages_text=PAGES, source_pages=1008,
+        brief=booklet_spec.normalize({"questions_per_chapter": 0}),
+    )
+    assert "duplicate" in {f["code"] for f in report["failures"]}
+
+
+def test_repair_prompt_names_the_fix_not_just_the_failure():
+    report = booklet_verify.verify_chapter(
+        written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}]),
+        pages_text=PAGES, source_pages=1008, brief=booklet_spec.normalize({"questions_per_chapter": 0}),
+    )
+    text = booklet_verify.repair_prompt_failures(report)
+    assert "99999" in text
+    assert "→" in text
+
+
+# --------------------------------------------------------------------------
+# The model shape
+
+
+def test_validate_model_rejects_a_chapter_with_no_page():
+    with pytest.raises(booklet_spec.ModelError):
+        booklet_spec.validate_model(
+            {"title_ar": "م", "source": {"pages": 10},
+             "chapters": [{"n": 1, "title_ar": "ف", "sections": [{"title": "ق", "page": 1}]}]}
+        )
+
+
+def test_validate_model_accepts_a_written_chapter():
+    booklet_spec.validate_model(
+        {"title_ar": "م", "source": {"pages": 1008}, "chapters": [written_chapter()]}
+    )
+
+
+# --------------------------------------------------------------------------
+# The provider client
+
+
+def test_without_a_key_the_client_refuses_instead_of_inventing(monkeypatch):
+    for name in ("FINAL_LLM_PROVIDER", "FINAL_LLM_API_KEY", "FINAL_LLM_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    assert llm.configured() is False
+    with pytest.raises(llm.LLMNotConfigured):
+        llm.complete("اكتب")
+
+
+def test_a_key_without_a_model_is_still_not_configured(monkeypatch):
+    monkeypatch.setenv("FINAL_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("FINAL_LLM_API_KEY", "x")
+    monkeypatch.setenv("FINAL_LLM_MODEL", "")
+    monkeypatch.setattr(llm, "DEFAULT_MODELS", {})
+    assert llm.configured() is False
+
+
+# --------------------------------------------------------------------------
+# The renderer, drawing the written shape
+
+
+def test_the_renderer_draws_intro_sections_examples_and_mcq():
+    model = {
+        "title_ar": "المحاسبة المالية",
+        "title_en": "",
+        "student": "أحمد عمار",
+        "source": {"pages": 1008},
+        "chapters": [written_chapter()],
+        "totals": booklet_spec.totals({"chapters": [written_chapter()]}),
+    }
+    page = booklet_render.html(model)
+    assert "الفصل في سطور" in page
+    assert "مثال محلول" in page
+    assert "الفهرس" in page
+    assert "أحمد عمار" in page
+
+
+# --------------------------------------------------------------------------
+# The chain itself, with the model stubbed out.
+#
+# This is the test that makes the missing key a wiring problem rather than a
+# design problem: everything between the segments and the finished model runs,
+# in order, including the repair loop. What it does not test is whether a real
+# model writes well - nothing can, until there is a key.
+
+
+def _stub_model(monkeypatch, *, first_chapter, repair=None):
+    calls = {"plan": 0, "understand": 0, "write": 0, "repair": 0}
+
+    def fake(prompt, **kwargs):
+        if "خطّط فصل" in prompt:
+            calls["plan"] += 1
+            return {
+                "thesis": "المحاسبة بتسجل وبتفسر.",
+                "topics": [
+                    {"id": "t1", "title": "المحاسبة لغة الأعمال", "pages": [3], "importance": "core"},
+                    {"id": "t2", "title": "الرصيد الطبيعي", "pages": [4], "importance": "core"},
+                    {"id": "t3", "title": "الاعتراف بالإيراد", "pages": [4], "importance": "supporting"},
+                ],
+                "teach_order": ["t1", "t3", "t2"],
+                "page_budget": {"t1": 2, "t2": 2, "t3": 2},
+                "assessment_focus": ["t1"],
+                "unanswerable": [],
+            }
+        if "اقرا الفصل كله" in prompt:
+            calls["understand"] += 1
+            return {"title_ar": "فصل", "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 3}]}
+        if "اكتب فصل" in prompt:
+            calls["write"] += 1
+            return dict(first_chapter)
+        calls["repair"] += 1
+        return dict(repair if repair is not None else first_chapter)
+
+    monkeypatch.setattr(llm, "complete_json", fake)
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    return calls
+
+
+SEGMENTS = [
+    {"page": 1, "kind": "heading", "text": "المحاسبة المالية", "heading_level": 1},
+    {"page": 3, "kind": "heading", "text": "1: دور المحاسبة", "heading_level": 1},
+    {"page": 3, "kind": "paragraph",
+     "text": "المحاسبة هي عملية تنظيم وتحليل وإيصال المعلومات المالية المستخدمة في صنع القرار.",
+     "bbox": [10, 10, 500, 30], "reading_order": 1, "heading_level": None, "block_id": "b1"},
+    {"page": 4, "kind": "paragraph",
+     "text": "يجب تسجيل الإيرادات عند اكتسابها. الرصيد الطبيعي للأصول مدين.",
+     "bbox": [10, 10, 500, 30], "reading_order": 1, "heading_level": None, "block_id": "b2"},
+]
+
+
+def test_the_chain_runs_end_to_end_and_verifies(monkeypatch):
+    from final_engine import booklet_agent
+
+    calls = _stub_model(monkeypatch, first_chapter=written_chapter())
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+    )
+    assert calls["understand"] == 1 and calls["write"] == 1
+    assert model["chapters"] and model["verification"]["ok"]
+    assert model["totals"]["questions"] == 2
+
+
+def test_a_chapter_that_fails_verification_goes_back_once_and_then_ships(monkeypatch):
+    from final_engine import booklet_agent
+
+    broken = written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}])
+    calls = _stub_model(monkeypatch, first_chapter=broken, repair=written_chapter())
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+    )
+    assert calls["repair"] == 1
+    assert model["verification"]["ok"]
+    assert model["chapters"][0]["points"][0]["text"].endswith("القرار.")
+
+
+def test_a_chapter_that_never_passes_is_dropped_not_shipped(monkeypatch):
+    from final_engine import booklet_agent
+
+    broken = written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}])
+    _stub_model(monkeypatch, first_chapter=broken, repair=broken)
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+    )
+    assert model["chapters"] == []
+    assert model["verification"]["dropped"][0]["n"] == 1
+    assert model["verification"]["ok"] is False
+
+
+def test_a_chapter_already_written_is_not_written_again(monkeypatch):
+    """A free tier runs out mid-book; the work already done must survive."""
+    from final_engine import booklet_agent
+
+    calls = _stub_model(monkeypatch, first_chapter=written_chapter())
+    kept = written_chapter(n=1, title_ar="الأول")
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 20, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+        existing=[kept],
+    )
+    assert calls["understand"] == 0 and calls["write"] == 0
+    assert [c["n"] for c in model["chapters"]] == [1]
+    assert model["chapters"][0]["title_ar"] == "الأول"

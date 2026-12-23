@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     demo_page_enabled: bool = False
 
     # Ingest. "auto" picks PaddleOCR when installed, else Tesseract.
+    # One web service and no background worker is the shape of a free plan, so the
+    # queue is drained by the process that receives the request. Safe to run
+    # alongside a separate worker: claim() uses FOR UPDATE SKIP LOCKED.
+    booklet_worker_inline: bool = False
     ingest_engine: str = "auto"
     ingest_dpi: int = 300
     ingest_ocr_lang: str = "ara"

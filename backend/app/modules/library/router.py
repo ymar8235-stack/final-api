@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,9 +26,11 @@ from app.api.deps import student_db
 from app.core.config import get_settings
 from app.core.errors import Conflict, NotFound, ValidationFailed
 from app.jobs.intake import intake_blob
-from app.modules.library import quality, render, storage
-from app.modules.library.models import ContentJob, Document, DocumentBlob
+from app.modules.library import booklet_service, quality, render, storage
+from app.modules.library.models import BookletJob, ContentJob, Document, DocumentBlob
 from app.modules.library.schemas import (
+    BookletJobOut,
+    BookletRequest,
     DocumentOut,
     JobOut,
     PageOut,
@@ -256,4 +259,133 @@ async def upload_document(
             if intake.already_extracted
             else "الملف قيد المعالجة. تابع حالة المهمة للاطلاع على التقدم."
         ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Booklets (مذكرة): a generated study booklet for one document.
+#
+# The work is minutes on a big book and holds the whole document in memory, so
+# the route never builds one. It queues a row in booklet_jobs and returns it;
+# `python -m app.jobs.booklet_worker` claims the row, and the client polls this
+# same shape until status is done and download_url appears.
+
+
+def _booklet_out(job: BookletJob, *, reused: bool = False) -> BookletJobOut:
+    ready = job.status == "done" and bool(job.pdf_storage_key)
+    return BookletJobOut(
+        id=job.id,
+        document_id=job.document_id,
+        status=job.status,
+        stage=job.stage,
+        progress_pct=job.progress_pct,
+        pages=job.pages,
+        byte_size=job.pdf_byte_size,
+        error=job.error,
+        chapter=job.chapter_n,
+        chapter_ready=bool((job.result or {}).get("chapter")),
+        download_url=booklet_service.download_path(job) if ready else None,
+        reused=reused,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
+
+
+@router.post(
+    "/documents/{document_id}/booklet",
+    response_model=BookletJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def create_booklet(
+    document_id: uuid.UUID,
+    body: BookletRequest | None = None,
+    db: Session = Depends(student_db),
+):
+    """Ask for this document's booklet, or get the one that already exists.
+
+    Idempotent by document: a second call returns the same job with
+    `reused: true` instead of building a second copy. A failed job is retried in
+    place, and `regenerate: true` rebuilds a finished one.
+
+    Refused with 409 while the book is still being ingested, because a booklet
+    built from half a book has an index that is missing chapters and page
+    numbers that point at pages nobody read.
+    """
+    document = door.get_document(db, document_id)
+    job, fresh = booklet_service.request(
+        db,
+        document,
+        regenerate=bool(body and body.regenerate),
+        chapter=(body.chapter if body else None),
+        chapters_en=(body.chapters_en if body else None),
+        brief=(body.brief if body else None),
+    )
+    return _booklet_out(job, reused=not fresh)
+
+
+@router.get("/documents/{document_id}/booklet", response_model=BookletJobOut)
+def get_booklet(document_id: uuid.UUID, db: Session = Depends(student_db)):
+    """Poll the booklet job for a document you own."""
+    door.get_document(db, document_id)
+    job = booklet_service.get(db, document_id)
+    if job is None:
+        raise NotFound("no booklet has been asked for on this document")
+    return _booklet_out(job)
+
+
+@router.get("/documents/{document_id}/booklet/chapter")
+def get_booklet_chapter(
+    document_id: uuid.UUID,
+    chapter: int | None = Query(None, ge=1),
+    db: Session = Depends(student_db),
+):
+    """The structured chapter the app renders, not a picture of it.
+
+    Every claim arrives with its page as a number beside the document id, so a
+    tap can open the book where the claim came from. The PDF stays the export and
+    print artifact; this is the reading surface.
+    """
+    job = booklet_service.get(db, document_id, chapter)
+    if job is None:
+        raise NotFound("no booklet has been asked for on this document")
+    if job.status in ("queued", "running"):
+        raise Conflict("المذكرة لسه بتتعمل، جرّب تاني بعد شوية.")
+    if job.status == "failed":
+        raise NotFound(job.error or "the booklet could not be built for this document")
+    payload = booklet_service.chapter_payload(job, document_id)
+    if payload is None:
+        raise NotFound("this job has no chapter content stored")
+    return payload
+
+
+@router.get("/documents/{document_id}/booklet/pdf")
+def download_booklet(
+    document_id: uuid.UUID,
+    chapter: int | None = Query(None, ge=1),
+    db: Session = Depends(student_db),
+):
+    """The booklet itself, as a PDF.
+
+    Served from the same content-addressed store as the uploaded book, so a
+    student who generated a booklet yesterday still has it today.
+    """
+    document = door.get_document(db, document_id)
+    job = booklet_service.get(db, document_id, chapter)
+    if job is None:
+        raise NotFound("no booklet has been asked for on this document")
+    if job.status in ("queued", "running"):
+        raise Conflict("المذكرة لسه بتتعمل، جرّب تاني بعد شوية.")
+    if job.status == "failed" or not job.pdf_storage_key:
+        raise NotFound("the booklet could not be built for this document")
+    try:
+        path = storage.materialize(job.pdf_storage_key)
+    except storage.StorageUnavailable as exc:
+        raise NotFound(str(exc)) from exc
+
+    name = f"مذكرة-{(document.title or 'الكتاب').strip()[:40]}.pdf"
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=name,
+        headers={"cache-control": "private, max-age=3600"},
     )

@@ -1,0 +1,278 @@
+# المذكرة: من كتاب مرفوع إلى PDF
+
+A student uploads a book, says what he wants, and gets a study booklet: Arabic,
+navy and orange, an index with the book's real page numbers, and per chapter an
+explanation, worked examples, comparison tables and questions with their answers
+and pages.
+
+This file is for the people running it. It says what the pipeline does, what the
+API looks like, what the deploy has to provide, and — at the end, in plain words
+— what has not been proven yet.
+
+---
+
+## 1. The chain
+
+Six steps, each a separate prompt with one job, and the order is the design:
+
+| step | module | what it does | needs a model |
+|---|---|---|---|
+| extract | `backend/ingest` | book text, chapters, sections, pages. Already shipped and measured. | no |
+| spine | `final_engine/booklet_agent.py` | the book's chapters and page ranges, in order, from the extracted headings. No call, no cost. | no |
+| plan | `booklet_prompts.py` → `PLAN_PROMPT`, `final_engine/booklet_plan.py` | per chapter: the thesis, the topics in **teaching** order, importance, prerequisites, a page budget, and what the book cannot support | yes |
+| understand | `final_engine/booklet_prompts.py` → `UNDERSTAND_PROMPT` | per chapter: the ideas, the terms, the dependencies, what is likely examined | yes |
+| brief | `final_engine/booklet_spec.py` | what the student asked for, normalised; carried verbatim into every later prompt | no |
+| write | `booklet_prompts.py` → `WRITE_PROMPT` | the chapter itself: intro, sections with explanation, worked examples, tables, points, definitions, questions | yes |
+| verify | `final_engine/booklet_verify.py` | every page reference, quotation and figure checked against the book; failures go back as a repair, never out the door | no |
+
+The plan is what turns a list of information into a lesson. Without it the
+writer follows the book's page order, which is the difference between a booklet
+and a dump. `booklet_plan.problems()` then checks the written chapter against the
+plan: every `core` topic produced a section, every page reference falls inside
+the chapter, and any topic in `unanswerable[]` is said out loud instead of
+invented. "Do not drop important ideas" stops being a judgement and becomes a
+structural check. A planner that fails falls back to a plan built from the
+understand step, marked `source: "fallback"`, so a provider hiccup costs the
+ordering and never the chapter.
+
+Teaching and simplification share one call per section: the writer returns
+`explain_simple` and `explain_deep` together, and a separate repair call fires
+only when the schema fails or readability fails. Six calls per chapter instead of
+ten, which on a free tier is the difference between two chapters a day and three.
+
+`final_engine/booklet_agent.py` runs that chain per chapter, because a 1000-page
+book does not fit in a context window and a model asked to summarise a book it
+cannot see writes a plausible book instead. A chapter that cannot pass
+verification after its repair is **dropped and named** in
+`model.verification.dropped`, not shipped with a claim the book does not carry.
+
+`final_engine/llm.py` is the provider seam. It reads four environment variables
+and speaks Gemini, OpenAI, OpenRouter, Anthropic or a local Ollama. With no key,
+`configured()` is `False`, the API refuses the request, and nothing falls back to
+writing without a model.
+
+## 2. The API
+
+```
+POST /v1/library/documents/{document_id}/booklet                 -> 202 BookletJobOut
+GET  /v1/library/documents/{document_id}/booklet?chapter=3       -> 200 BookletJobOut
+GET  /v1/library/documents/{document_id}/booklet/chapter?chapter=3 -> 200 JSON
+GET  /v1/library/documents/{document_id}/booklet/pdf?chapter=3   -> 200 application/pdf
+```
+
+The PDF is the export and print artifact. The chapter route is the reading
+surface: the same structured chapter the engine stores, with every page as a
+number beside the document id, so a tap can open the book where the claim came
+from. It is a separate route rather than a field on the status poll because the
+poll is hit every few seconds while a job runs and the chapter is the whole
+document.
+
+`chapter` is how the product is actually used: a student opens the chapter he is
+studying and pays for that one. Omit it and the job is the whole book. The two
+are separate rows, and each caches the other: a whole-book job takes any chapter
+that already exists instead of writing it again, and a finished whole-book job
+leaves a row per chapter behind, so asking for one later is a lookup.
+
+Request body on `POST`, all optional:
+
+```json
+{
+  "regenerate": false,
+  "chapter": 3,
+  "brief": {
+    "goal": "مذكرة مراجعة تشرح الفصل وتختبره",
+    "pages": 0,
+    "depth": "medium",
+    "register": "فصحى مبسطة",
+    "questions_per_chapter": 15,
+    "question_types": ["short", "mcq"],
+    "emphasis": ["الإقفال"],
+    "skip": [],
+    "exam_focus": false
+  },
+  "chapters_en": {"1": "The Role of Accounting in Society"}
+}
+```
+
+Response:
+
+```json
+{
+  "id": "…", "document_id": "…",
+  "chapter": 3,
+  "status": "queued | running | done | failed",
+  "stage": "queued | reading | building | writing | rendering | storing | done",
+  "progress_pct": 0,
+  "pages": null, "byte_size": null, "error": null,
+  "download_url": null,
+  "reused": false,
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+`download_url` is `null` until there is a PDF to fetch, so a button never links
+to a 404. `stage` and `progress_pct` move together while the worker writes.
+
+Errors:
+
+| case | status | message |
+|---|---|---|
+| book still being ingested | 409 | «الكتاب لسه بيتجهّز…» |
+| ingest failed | 409 | «تجهيز الكتاب فشل…» |
+| no readable text | 409 | «الكتاب مافيهوش نص كفاية…» |
+| no model configured | 503 | «توليد المذكرة محتاج موديل… المشكلة عندنا مش عندك.» |
+| PDF asked for while building | 409 | «المذكرة لسه بتتعمل…» |
+
+**Twice is once.** `booklet_jobs` is unique on `(document_id, chapter_n)`, as
+two partial indexes because Postgres treats NULLs as distinct: a second POST
+returns the same row with `reused: true`. A failed job is retried in place;
+`regenerate: true` rebuilds a finished one and the new PDF replaces the old
+pointer. One booklet per document per chapter, always the latest.
+
+**A booklet resumes.** Each finished chapter is written into
+`booklet_jobs.result.chapters` as it is produced, and the next attempt skips
+chapters already there. On a free tier that runs out of requests mid-book, the
+work done is not paid for twice.
+
+## 3. The default brief is the product
+
+Most students will never open the brief. What they get when they say nothing is
+the shape he already approved: an index page with the book's real page numbers,
+then per chapter a lead box that says what the chapter answers, sections with
+real explanation in the book's own terms, a worked example per idea, a
+comparison table where the book draws a distinction, then key points,
+definitions, and questions at the end with their answers and pages.
+
+`pages: 0` means "size it from the book": six pages a chapter, clamped to
+24–80. Fifteen questions a chapter. The brief is the refinement on top of that,
+never the thing that makes the booklet thin.
+
+## 3b. Readability is a rule, not an opinion
+
+`MAX_MEAN_SENTENCE = 18` words and `MAX_UNDEFINED_TERMS = 4` per section, both in
+`final_engine/booklet_verify.py`. A section over either, or a schema failure,
+comes back as a `readability` failure with the measured number in the message and
+goes through the same repair loop as an invented page. The measurements are
+recorded on the chapter under `checked.readability`, so two runs can be compared.
+Nothing about it is a model call: the same chapter has to produce the same
+booklet twice, and a repair that fires differently on two runs is a bug that
+looks like variety.
+
+## 3c. The renderer
+
+WeasyPrint by default (`FINAL_BOOKLET_ENGINE=weasyprint`, or `chrome` to roll
+back). Measured on the same HTML: a three-page chapter costs **87 MB** peak and
+2.6 s in WeasyPrint against **1680 MB** and 2.1 s in a headless Chrome; a fifty
+page book costs **172 MB** and 9.6 s against 1757 MB and 3.2 s. The deploy is a
+512 MB container, so the browser does not fit and the speed difference does not
+matter under chapter-on-demand.
+
+Two layout rules came out of making both engines agree, and both are load-bearing:
+
+- **No multi-column CSS.** Chrome fragments a columned block across pages,
+  WeasyPrint collapses it to one column, so the same model produced two different
+  booklets. A pane is now one table row whose right cell holds the first half of
+  the items and whose left cell holds the second half: column-wise reading order,
+  identical in both engines.
+- **No mostly-empty page.** `to_pdf_balanced()` renders, measures every page's
+  fill, and re-renders with the slack turned into leading between blocks. On the
+  fifty page book: minimum fill 77%, median 97%, no page under 70%. A page that
+  is still short after that is short on content, and the answer is the six-page
+  chapter shape, not padding paper.
+
+## 4. What the deploy lane must provide
+
+Hand this list over verbatim. Every item was checked against the install that
+renders the booklet, not recalled.
+
+1. **The pango stack, for WeasyPrint.** WeasyPrint loads these by soname at
+   import (`weasyprint/text/ffi.py`), so these are the ones that must exist:
+   `libpango-1.0.so.0`, `libpangoft2-1.0.so.0`, `libharfbuzz.so.0`,
+   `libfontconfig.so.1`, `libgobject-2.0.so.0`. `libharfbuzz-subset.so.0` and
+   `libharfbuzz-vector.so.0` are optional in 70.0 and warn when missing.
+   ```
+   apt-get update && apt-get install -y --no-install-recommends \
+     libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libharfbuzz-subset0 \
+     libfontconfig1 libfreetype6 libfribidi0 libthai0 libffi8 \
+    && rm -rf /var/lib/apt/lists/*
+   pip install "weasyprint==70.0"
+   ```
+   `libfribidi0` is the bidi engine; without it Arabic comes out in logical order
+   and reads backwards. `pymupdf` stays in the image too: the worker counts PDF
+   pages with it and `to_pdf_balanced()` measures page fill with it.
+2. **The fonts travel with the code.** `backend/final_engine/fonts/` holds
+   `Cairo.ttf`, `Amiri-Regular.ttf`, `Amiri-Bold.ttf` (1.4 MB, OFL). They load
+   through `base_url` set to the package directory, so no `fc-cache` step and no
+   system Arabic font is required. `FINAL_BOOKLET_FONTS` overrides the directory.
+   `fonts-dejavu-core` is optional, only for the generic `serif`/`sans-serif`
+   fallback if a packaged font were ever missing.
+3. **Environment variables** (`env_prefix="FINAL_"`, so the setting
+   `booklet_worker_inline` is `FINAL_BOOKLET_WORKER_INLINE`)
+   ```
+   FINAL_LLM_PROVIDER=gemini
+   FINAL_LLM_API_KEY=<the key, from the vault>
+   FINAL_LLM_MODELS=gemini-3.8-flash,gemini-3.5-flash-lite
+   FINAL_BOOKLET_ENGINE=weasyprint          # or chrome to roll back
+   FINAL_BOOKLET_WORKER_INLINE=true         # no separate worker process needed
+   FINAL_STORAGE_BACKEND=postgres           # blob_bytes: the PDF survives a redeploy
+   ```
+   The default storage backend is `local`, which on Render is ephemeral disk: the
+   booklet would work until the next deploy and then 404. `postgres` is the
+   setting that makes "stored in Postgres" true.
+4. **The queue.** With `FINAL_BOOKLET_WORKER_INLINE=true` the web process drains
+   it in a daemon thread. Otherwise a separate process does:
+   ```
+   python -m app.jobs.booklet_worker --loop
+   ```
+   Two processes are safe (`claim()` uses `FOR UPDATE SKIP LOCKED`) but not
+   faster: one CPU, one booklet at a time.
+5. **The migration**
+   ```
+   alembic upgrade head     # adds booklet_jobs (0010) and its RLS policies
+   ```
+   Not yet applied anywhere. This is the first thing to run.
+6. **Memory.** A chapter is three to six pages: 87 MB peak to render. The worker
+   holds one chapter's text at a time, not the book's, so the 512 MB container has
+   room. Rendering the whole book in one job is not the shape and is not supported.
+
+## 5. What has not been proven
+
+Written here on purpose, so that no one describes a first booklet as good before
+a person has read one.
+
+- **The model path has never run.** There is no key yet. The prompts have not
+  been sent to a real model, the token budgets (`CHAPTER_CHAR_BUDGET`,
+  `max_tokens`) are estimates, and the Arabic quality of the writing is unproven.
+- **Cost and latency are unknown.** No measurement exists for a real chapter, so
+  no estimate for a whole book is honest yet.
+- **Migration 0010 has never been applied** to a database. Its SQL and its RLS
+  policies are unexercised.
+- **The free tier may not fit a whole book.** Google no longer publishes the
+  per-model free requests-per-day for text models; AI Studio's dashboard shows
+  the live number, and third-party measurements report figures as low as 20 a
+  day for some models. One booklet is roughly two requests per chapter, so a
+  16-chapter book is ~35 requests. Check the dashboard before promising a
+  student a full booklet on a free key; the resume path exists for exactly this.
+- **What the verifier does not catch.** It checks pages, quotations, figures,
+  emptiness, duplicates and question counts. It cannot tell whether an
+  explanation is *good*, whether a question tests understanding rather than
+  recall, or whether a definition is the book's emphasis rather than its
+  footnote. A person reading one chapter is still the only test of that.
+
+## 6. Running it
+
+With a key:
+
+```
+python3 scripts/booklet_smoke.py --segments out/amgs.json --chapter 1 \
+    --student "أحمد عمار" --out /tmp/one-chapter.pdf
+```
+
+Without a key it prints what is missing and exits 2, so a CI step that runs it
+early fails loudly instead of skipping.
+
+Tests that need neither a database nor a model:
+
+```
+pytest tests/test_booklet_pipeline.py
+```

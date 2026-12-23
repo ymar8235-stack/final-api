@@ -145,3 +145,47 @@ class CitationOut(BaseModel):
     page_label: str | None = None
     segment_id: uuid.UUID
     quote: str | None = None
+
+
+class BookletRequest(BaseModel):
+    """What a client may ask for when it creates a booklet.
+
+    Both fields are optional: the button in the app sends nothing, and a client
+    that knows the book's English chapter titles can pass them so the headings
+    come out bilingual.
+    """
+
+    regenerate: bool = False
+    # Ask for one chapter, or omit for the whole book. Chapter-on-demand is the
+    # default product shape: a student opens the chapter he is studying and pays
+    # for that, not for the book.
+    chapter: int | None = None
+    chapters_en: dict[str, str] | None = None
+    # What the student wants: pages, depth, examples, question count, topics to
+    # emphasise. Normalised by final_engine.booklet_spec before it is stored.
+    brief: dict | None = None
+
+
+class BookletJobOut(BaseModel):
+    """The booklet job as the client polls it.
+
+    `download_url` is present only when there is a PDF to fetch: a URL that 404s
+    is worse than no URL, because the client has to guess whether it is early.
+    """
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    chapter: int | None = None
+    # True when the structured chapter is stored, so the app knows it can fetch
+    # the readable version and not only the PDF.
+    chapter_ready: bool = False
+    status: str  # queued | running | done | failed
+    stage: str  # queued | reading | building | rendering | storing | done
+    progress_pct: int
+    pages: int | None = None
+    byte_size: int | None = None
+    error: str | None = None
+    download_url: str | None = None
+    reused: bool = False
+    created_at: datetime
+    updated_at: datetime
