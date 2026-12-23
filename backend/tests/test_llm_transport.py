@@ -193,3 +193,33 @@ def test_two_jobs_do_not_share_one_deadline():
     assert seen["a_start"] is not None and seen["b_start"] is not None
     # b clearing its own deadline must not clear a's while a is still running
     assert llm.remaining() is None
+
+
+def test_two_jobs_do_not_share_the_model_that_answered(monkeypatch, stub_factory):
+    """The model name is provenance: a chapter must not be credited to a model
+    another job was using at the same time."""
+    import threading
+
+    first = stub_factory(answer={"thesis": "أ"})
+    second = stub_factory(answer={"thesis": "ب"})
+    seen = {}
+
+    def run(name, stub, model):
+        monkeypatch.setenv("FINAL_LLM_BASE_URL", stub.url)
+        monkeypatch.setenv("FINAL_LLM_MODELS", model)
+        monkeypatch.setenv("FINAL_LLM_API_KEY", "k")
+        monkeypatch.setenv("FINAL_LLM_PROVIDER", "gemini")
+        llm.complete_json("اكتب", retries=0)
+        seen[name] = llm.used_model()
+
+    threads = [
+        threading.Thread(target=run, args=("a", first, "model-a")),
+        threading.Thread(target=run, args=("b", second, "model-b")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert seen["a"] == "model-a"
+    assert seen["b"] == "model-b"

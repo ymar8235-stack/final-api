@@ -116,13 +116,10 @@ def _settings() -> tuple[str, str, str, str]:
     return provider, key, model, base
 
 
-def _model_override(model: str) -> None:
-    """Point the next call at one model without touching the caller's signature."""
-    global _CURRENT_MODEL
-    _CURRENT_MODEL = model
-
-
-_CURRENT_MODEL = ""
+# Which model answered, per context. Not a module global: two jobs in one worker
+# would overwrite each other and a chapter would be attributed to a model that
+# did not write it.
+_USED_MODEL: ContextVar[str] = ContextVar("booklet_used_model", default="")
 
 
 def models() -> list[str]:
@@ -192,37 +189,10 @@ def _provider_status(detail: str) -> str:
     return match.group(1) if match else ""
 
 
-def _gemini_native(system: str, messages: list[dict], *, json_mode: bool, temperature: float,
-            max_tokens: int, timeout: int) -> str:
-    provider, key, model, base = _settings()
-    model = _CURRENT_MODEL or model
-    base = base or "https://generativelanguage.googleapis.com/v1beta"
-    url = f"{base}/models/{model}:generateContent?key={key}"
-    contents = [
-        {"role": "user" if m["role"] == "user" else "model", "parts": [{"text": m["content"]}]}
-        for m in messages
-    ]
-    payload: dict = {
-        "contents": contents,
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": max_tokens,
-            **({"responseMimeType": "application/json"} if json_mode else {}),
-        },
-    }
-    if system:
-        payload["systemInstruction"] = {"parts": [{"text": system}]}
-    data = _post(url, payload, {}, timeout)
-    try:
-        return data["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError) as exc:
-        raise LLMError(f"unexpected provider shape: {json.dumps(data)[:400]}") from exc
 
-
-def _openai_compatible(system: str, messages: list[dict], *, json_mode: bool, temperature: float,
-                       max_tokens: int, timeout: int) -> str:
-    _, key, model, base = _settings()
-    model = _CURRENT_MODEL or model
+def _openai_compatible(system: str, messages: list[dict], *, model: str, json_mode: bool,
+                       temperature: float, max_tokens: int, timeout: int) -> str:
+    _, key, _, base = _settings()
     url = f"{base.rstrip('/')}/chat/completions"
     payload: dict = {
         "model": model,
@@ -242,30 +212,7 @@ def _openai_compatible(system: str, messages: list[dict], *, json_mode: bool, te
         raise LLMError(f"unexpected provider shape: {json.dumps(data)[:400]}") from exc
 
 
-def _anthropic(system: str, messages: list[dict], *, json_mode: bool, temperature: float,
-               max_tokens: int, timeout: int) -> str:
-    _, key, model, base = _settings()
-    model = _CURRENT_MODEL or model
-    url = f"{(base or 'https://api.anthropic.com/v1').rstrip('/')}/messages"
-    payload = {
-        "model": model,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "system": system,
-        "messages": messages,
-    }
-    headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
-    data = _post(url, payload, headers, timeout)
-    try:
-        return data["content"][0]["text"]
-    except (KeyError, IndexError) as exc:
-        raise LLMError(f"unexpected provider shape: {json.dumps(data)[:400]}") from exc
 
-
-# A chapter that has not answered in a few minutes is not going to. The deadline
-# is wall clock for the whole job, not per call, because three models times two
-# retries times a long timeout is eighteen minutes of a student watching a
-# spinner. Whoever runs a job calls `start_deadline()` first.
 # Per context, not per process. A module global is shared by every job in the
 # worker, so one job finishing wipes another job's deadline and the second one
 # runs unbounded. That race only shows up when two jobs overlap, which is exactly
@@ -322,7 +269,6 @@ def complete(
         left = remaining()
         if left is not None and left <= 5:
             break
-        _model_override(model)
         for attempt in range(retries + 1):
             left = remaining()
             if left is not None and left <= 5:
@@ -338,6 +284,7 @@ def complete(
                     call,
                     system,
                     messages,
+                    model=model,
                     json_mode=json_mode,
                     temperature=temperature,
                     max_tokens=max_tokens,
@@ -345,6 +292,7 @@ def complete(
                 )
                 try:
                     answer = future.result(timeout=per_call + 5)
+                    _USED_MODEL.set(model)
                 except FutureTimeout as exc:
                     # Do not wait for it: the point of the deadline is that the
                     # job stops waiting. One abandoned thread is cheaper than a
@@ -371,15 +319,14 @@ def complete(
                 attempts.append(f"{model} {exc}")
                 if attempt < retries:
                     time.sleep(2 * (attempt + 1))
-    _model_override("")
     spent = _DEADLINE_SECONDS.get()
     used = f"{spent}s" if spent else "no deadline"
     raise LLMError(f"every model in the chain failed ({used}): " + "؛ ".join(attempts)) from last
 
 
 def used_model() -> str:
-    """The model that answered the last call in this process."""
-    return _CURRENT_MODEL
+    """The model that answered the last call in this context."""
+    return _USED_MODEL.get()
 
 
 def _loads(text: str) -> dict:
