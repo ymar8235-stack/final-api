@@ -27,6 +27,9 @@ class Job:
     pdf_byte_size = 100
     pdf_storage_key = "key"
     error = None
+    attempts = 0
+    max_attempts = 2
+    claimed_at = None
     created_at = datetime.now(timezone.utc)
     updated_at = datetime.now(timezone.utc)
     result = {
@@ -232,3 +235,15 @@ def test_a_failed_job_can_be_requeued_without_the_student_role(monkeypatch):
     assert fresh is True
     assert called["id"] == failed.id
     assert job is failed
+
+
+def test_the_job_payload_shows_how_hard_it_tried():
+    """A stuck job should be diagnosable from the API, not from a database shell."""
+    job = Job()
+    job.attempts = 2
+    job.max_attempts = 2
+    job.claimed_at = datetime.now(timezone.utc)
+    out = router._booklet_out(job)
+    assert out.attempts == 2
+    assert out.max_attempts == 2
+    assert out.claimed_at is not None

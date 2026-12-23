@@ -191,6 +191,12 @@ class BookletJobOut(BaseModel):
     pages: int | None = None
     byte_size: int | None = None
     error: str | None = None
+    # Operator-visible state, because every diagnosis of a stuck job otherwise
+    # needs a database shell: how many attempts it has had, how many it gets, and
+    # when a worker last claimed it.
+    attempts: int = 0
+    max_attempts: int = 0
+    claimed_at: datetime | None = None
     download_url: str | None = None
     reused: bool = False
     created_at: datetime
