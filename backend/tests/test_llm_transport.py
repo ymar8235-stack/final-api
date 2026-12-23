@@ -135,3 +135,31 @@ def test_a_401_stops_the_chain(monkeypatch, stub_factory):
     assert caught.value.status == 401
     # it failed once, not once per model: a bad key is not a busy model
     assert len(denied.seen) == 1
+
+
+def test_extra_body_reaches_the_server(monkeypatch, stub_factory):
+    """A silently dropped reasoning knob returns an empty answer, not an error."""
+    stub = stub_factory(answer={"thesis": "x"})
+    _configure(monkeypatch, base=stub.url, models="model-a")
+    monkeypatch.setenv("FINAL_LLM_EXTRA", '{"reasoning_effort":"low","max_tokens":3000}')
+
+    llm.complete_json("اكتب", retries=0)
+
+    sent = stub.seen[0]["payload"]
+    assert sent["reasoning_effort"] == "low"
+    assert sent["max_tokens"] == 3000
+    # and it overrides the default, rather than sitting beside it
+    assert sent["model"] == "model-a"
+
+
+def test_a_malformed_extra_body_is_an_error_not_a_no_op(monkeypatch):
+    monkeypatch.setenv("FINAL_LLM_EXTRA", "{reasoning_effort: low")
+    with pytest.raises(llm.LLMError) as caught:
+        llm.validate_config()
+    assert "FINAL_LLM_EXTRA" in str(caught.value)
+
+
+def test_an_extra_body_that_is_not_an_object_is_rejected(monkeypatch):
+    monkeypatch.setenv("FINAL_LLM_EXTRA", '["reasoning_effort"]')
+    with pytest.raises(llm.LLMError):
+        llm.extra_body()

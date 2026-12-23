@@ -412,6 +412,15 @@ def start_inline_worker(poll_seconds: int = POLL_SECONDS) -> "threading.Thread":
     """
     import threading
 
+    # Fail at startup on a malformed model config, not on the first chapter: a
+    # dropped FINAL_LLM_EXTRA returns an empty answer that looks like a bad prompt.
+    try:
+        from final_engine import llm as _llm
+
+        _llm.validate_config()
+    except Exception as exc:  # a missing key is not fatal here; the job says so
+        print(f"model config: {exc}")
+
     # Boot-time sweep before the first claim: a replaced container is the most
     # common way a row is orphaned, and this catches it in the same second the
     # process starts instead of waiting out the deadline.

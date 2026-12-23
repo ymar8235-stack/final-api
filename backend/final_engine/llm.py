@@ -10,6 +10,14 @@ settings and speaks the shape those settings imply:
     FINAL_LLM_MODELS     ordered chain, comma separated; wins over FINAL_LLM_MODEL
     FINAL_LLM_MODEL      single-model form, kept so nothing already written breaks
     FINAL_LLM_PROVIDER   only picks the default base URL when none is given
+    FINAL_LLM_EXTRA      JSON object merged into the request body, per provider
+
+`FINAL_LLM_EXTRA` exists because providers disagree about the knobs that decide
+whether you get an answer at all: a reasoning model spends its output budget
+thinking and returns an empty string unless you turn it down, and another ignores
+that knob and needs a bigger budget. A generic body merge keeps those facts in
+configuration instead of a branch per vendor, and a malformed value is an error
+at startup rather than a request that quietly behaves as if it were not set.
 
 One client, one shape: OpenAI's chat-completions. Every provider worth using
 speaks it now, Gemini included, through its /v1beta/openai/ endpoint. So pointing
@@ -119,6 +127,29 @@ def models() -> list[str]:
     return _chain()
 
 
+def extra_body() -> dict:
+    """The configured body overrides. Empty when unset; an error when malformed."""
+    raw = (os.environ.get("FINAL_LLM_EXTRA") or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LLMError(f"FINAL_LLM_EXTRA is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise LLMError("FINAL_LLM_EXTRA must be a JSON object, not a list or a string")
+    return parsed
+
+
+def validate_config() -> None:
+    """Fail at startup, not on the first chapter. Called by the worker on boot."""
+    extra_body()
+    if not configured():
+        raise LLMNotConfigured(
+            "no LLM provider configured: set FINAL_LLM_PROVIDER and FINAL_LLM_API_KEY"
+        )
+
+
 def configured() -> bool:
     provider, key, model, _ = _settings()
     if not provider or not model:
@@ -199,6 +230,8 @@ def _openai_compatible(system: str, messages: list[dict], *, json_mode: bool, te
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    # provider knobs last, so they can override anything above
+    payload.update(extra_body())
     headers = {"authorization": f"Bearer {key}"} if key else {}
     data = _post(url, payload, headers, timeout)
     try:
