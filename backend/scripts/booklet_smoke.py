@@ -65,6 +65,21 @@ def _remote(args) -> int:
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read()
 
+    # Refuse to ask for a chapter until the document itself says it is ready.
+    # An ingest job reporting 100% is not the same thing: a smoke test that
+    # trusts a progress bar it cannot verify is a smoke test that lies.
+    doc_status, doc_body = call("GET", f"{base}/library/documents/{args.document_id}")
+    if doc_status >= 400:
+        print("document", doc_status, doc_body[:300].decode("utf-8", "replace"))
+        return 1
+    document = json.loads(doc_body)
+    if document.get("status") != "ready":
+        print(f"document is {document.get('status')!r}, not ready: not asking for a chapter")
+        print(json.dumps(document, ensure_ascii=False)[:400])
+        return 2
+    print(f"document ready: {document.get('page_count')} pages, "
+          f"chapters_ready={document.get('chapters_ready')}, has_booklet={document.get('has_booklet')}")
+
     status, body = call("POST", url)
     print("POST", status, body[:400].decode("utf-8", "replace"))
     if status >= 400:

@@ -58,6 +58,45 @@ NO_MODEL = (
 )
 
 
+STALE = (
+    "المذكرة اتوقفت في النص (السيرفر اتقفل وهو شغال). تقدر تطلبها تاني."
+)
+
+
+# A worker that dies mid-job leaves the row in `running` with no thread behind
+# it, and `(document_id, chapter_n)` is unique, so without this the student can
+# never retry: every later request finds that row and is told it is running.
+# Same failure as the ingest lane's, so the same shape fixes it.
+def _stale_sql() -> str:
+    return (
+        "UPDATE booklet_jobs "
+        "   SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END, "
+        "       stage = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END, "
+        "       progress_pct = 0, "
+        "       error = CASE WHEN attempts >= max_attempts THEN :msg ELSE NULL END, "
+        "       claimed_at = NULL, "
+        "       updated_at = now() "
+        " WHERE status = 'running' "
+        "   AND COALESCE(claimed_at, updated_at) < now() - make_interval(secs => :secs) "
+        "RETURNING id"
+    )
+
+
+def reap_stale(session: Session | None = None, *, grace_seconds: int | None = None) -> int:
+    """Put rows a dead worker left behind back in the queue. Returns how many."""
+    deadline = int(getattr(settings, "booklet_deadline_seconds", 240) or 240)
+    grace = grace_seconds if grace_seconds is not None else deadline + 60
+    own = session is None
+    session = session or _session()
+    try:
+        rows = session.execute(text(_stale_sql()), {"secs": int(grace), "msg": STALE}).all()
+        session.commit()
+        return len(rows)
+    finally:
+        if own:
+            session.close()
+
+
 def _session() -> Session:
     return _session_factory()()
 
@@ -138,6 +177,8 @@ def _fail(session: Session, job: BookletJob, message: str, detail: str | None = 
 
 def run_one() -> bool:
     """Build one booklet. Returns False when the queue was empty."""
+    # every poll, so a job orphaned by a restart is retryable within one tick
+    reap_stale()
     job = claim()
     if job is None:
         return False

@@ -126,3 +126,49 @@ def test_chapters_are_counted_and_the_book_flag_is_separate():
             return FakeResult()
 
     assert booklet_service.ready_for(FakeDB(), uuid.uuid4()) == (2, True)
+
+
+def test_a_job_orphaned_by_a_restart_becomes_retryable():
+    """A dead worker leaves `running` with no thread, and the row is unique.
+
+    Without a reaper the student can never retry: every request finds that row
+    and is told it is running. This asserts the reaper targets exactly those
+    rows and puts them back in the queue.
+    """
+    from app.jobs import booklet_worker
+
+    sql = booklet_worker._stale_sql()
+    assert "status = 'running'" in sql
+    assert "claimed_at" in sql and "make_interval" in sql
+    assert "'queued'" in sql and "'failed'" in sql
+    assert "max_attempts" in sql
+
+
+def test_the_reaper_returns_how_many_it_freed_and_commits():
+    from app.jobs import booklet_worker
+
+    class Result:
+        def all(self):
+            return [(uuid.uuid4(),), (uuid.uuid4(),)]
+
+    class FakeSession:
+        def __init__(self):
+            self.params = None
+            self.committed = False
+
+        def execute(self, query, params):
+            self.params = params
+            return Result()
+
+        def commit(self):
+            self.committed = True
+
+        def close(self):
+            pass
+
+    session = FakeSession()
+    freed = booklet_worker.reap_stale(session, grace_seconds=300)
+    assert freed == 2
+    assert session.committed is True
+    assert session.params["secs"] == 300
+    assert session.params["msg"]
