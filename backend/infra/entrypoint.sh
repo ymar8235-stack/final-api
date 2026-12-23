@@ -47,7 +47,7 @@ PYEOF
 # claims it. Without it every upload sits at status "queued" for ever, which is
 # exactly what happened on the first deploy.
 echo "[entrypoint] starting ingest worker"
-python -m app.jobs.ingest_worker &
+python -m app.jobs.ingest_worker --loop &
 
 echo "[entrypoint] serving on ${PORT:-8000}"
 exec uvicorn infra.serve:app --host 0.0.0.0 --port "${PORT:-8000}" --timeout-keep-alive 75
