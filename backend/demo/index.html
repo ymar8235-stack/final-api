@@ -57,6 +57,20 @@
   .quality { font-size: 13px; color: var(--warn); background: var(--warn-soft);
              border-radius: 10px; padding: 10px 12px; margin-top: 12px; }
   .hidden { display: none; }
+  /* The waking state is the primary state while the app boots, not fine print. */
+  .wake { text-align: center; padding: 30px 18px 26px; }
+  .wake h2 { font-size: 26px; margin: 0 0 10px; letter-spacing: 0; }
+  .wake p { font-size: 14px; color: var(--muted); margin: 0 0 20px; line-height: 1.7; }
+  .wake .bar { height: 8px; margin: 0 auto; max-width: 260px; }
+  /* Indeterminate: a moving bar says "working". A bar frozen at 8% says "stuck". */
+  .wake .bar > i {
+    width: 45%; animation: slide 1.3s ease-in-out infinite;
+    transform: translateX(-110%);
+  }
+  @keyframes slide {
+    0%   { transform: translateX(-110%); }
+    100% { transform: translateX(240%); }
+  }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 99px;
          background: var(--accent); margin-inline-end: 6px; }
 </style>
@@ -68,11 +82,19 @@
     <p>ارفع مذكرتك، واسأل بالعامية. كل إجابة بتيجي مع الصفحة والاقتباس من الكتاب نفسه.</p>
   </header>
 
-  <div class="card">
+  <div class="card hidden" id="wakecard">
+    <div class="wake">
+      <h2>بنجهّز التطبيق…</h2>
+      <p>أول فتحة بعد فترة سكون بتاخد من ثانية لعشرات الثواني.<br>استنى شوية، مش محتاج تعمل حاجة.</p>
+      <div class="bar"><i></i></div>
+    </div>
+  </div>
+
+  <div class="card" id="bookcard">
     <h2>1 · الكتاب</h2>
     <div class="row">
-      <button id="pick">اختار ملف PDF</button>
-      <button id="sample" class="ghost">جرّب بمذكرة جاهزة</button>
+      <button id="pick" disabled>اختار ملف PDF</button>
+      <button id="sample" class="ghost" disabled>جرّب بمذكرة جاهزة</button>
       <input type="file" id="file" accept="application/pdf">
     </div>
     <div class="status" id="status"></div>
@@ -251,16 +273,24 @@ $('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
   // for it to wake. A deliberate wait reads as patience; an empty page reads as
   // broken. Say what is happening after a couple of seconds, and clear it the
   // moment the app answers.
+  const wakecard = $('wakecard');
+  const bookcard = $('bookcard');
   let settled = false;
   const waking = setTimeout(() => {
-    if (!settled) {
-      setStatus('بنصحّي التطبيق… أول فتحة بعد فترة سكون ممكن تاخد من ثانية لعشرات الثواني. استنى شوية.', 8);
-    }
+    if (settled) return;
+    // Replace the content, do not annotate it: a tappable button next to a
+    // stalled app is the loudest thing on the screen and it does nothing.
+    bookcard.classList.add('hidden');
+    wakecard.classList.remove('hidden');
   }, 2500);
   try {
     await bootstrap();
     settled = true;
     clearTimeout(waking);
+    wakecard.classList.add('hidden');
+    bookcard.classList.remove('hidden');
+    $('pick').disabled = false;
+    $('sample').disabled = false;
     setStatus('جاهز. اختار ملف أو جرّب المذكرة الجاهزة.');
     // ?autorun=1 makes the page drive itself, so a screenshot can show the
     // real end state without anyone clicking.
@@ -279,6 +309,8 @@ $('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
   } catch (e) {
     settled = true;
     clearTimeout(waking);
+    wakecard.classList.add('hidden');
+    bookcard.classList.remove('hidden');
     setStatus('تعذر التهيئة: ' + e.message + ' — اعمل تحديث للصفحة وجرّب تاني.');
   }
 })();
