@@ -1,0 +1,20 @@
+# Ingest module - runtime dependencies, pinned.
+# Install:  pip install -r requirements.txt
+# Heavy OCR extra (PaddleOCR):  pip install -r requirements-ocr-paddle.txt
+
+pymupdf==1.28.2          # PDF text layer, rendering, table detection
+pillow==12.3.0           # page images, crops
+numpy==2.2.6             # ink/grid analysis
+scipy==1.15.3            # morphological line detection, connected components
+pytesseract==0.3.13      # Tesseract wrapper (the binary is a system package)
+python-docx==1.2.0       # DOCX native path
+python-pptx==1.0.2       # PPTX native path
+
+# Optional, tests only: JSON Schema validation
+jsonschema==4.26.0
+
+# System packages (not pip):
+#   tesseract-ocr 4.1+ with ara.traineddata (tessdata_best) in a directory you pass
+#     as tessdata_dir. ara.traineddata is ~12 MB, from
+#     https://github.com/tesseract-ocr/tessdata_best
+#   libreoffice (headless) only for the DOCX -> PDF pagination path

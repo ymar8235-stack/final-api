@@ -1,0 +1,15 @@
+# PaddleOCR extra - the better Arabic engine for scans.
+#
+# Weight, measured on a 1 vCPU / 1.9 GB container:
+#   install size   ~700 MB (paddlepaddle 3.3.1 wheel + paddleocr 3.8.0 + paddlex)
+#   models         ~30 MB, downloaded on first use into ~/.paddlex
+#   RAM            a 1240 px page peaks near 1.5 GB. On a 1.9 GB box the full
+#                  resolution page (2480 px) was OOM-killed; 1240 px works.
+#   speed          ~13-25 s per A4 page on 1 CPU, no GPU.
+#   license        Apache 2.0, no key, no per-page cost.
+#
+# Install:  pip install -r requirements-ocr-paddle.txt
+# The digital-PDF, DOCX and PPTX paths work without this file.
+
+paddlepaddle==3.3.1
+paddleocr==3.8.0

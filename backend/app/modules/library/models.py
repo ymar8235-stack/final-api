@@ -1,0 +1,318 @@
+"""library: uploaded files, their structure, and the citation units.
+
+Two ideas carry this module.
+
+1. Content-addressed blobs. A textbook PDF uploaded by 1,000 students in the
+   same faculty is stored once, extracted once, embedded once. Storage is the
+   free tier that runs out first, and this is what keeps it from running out.
+
+2. page_number is NOT NULL on every segment and every chunk. There is no way
+   to insert content into the knowledge base without a resolvable page, which
+   is what makes "every answer cites its page" a property of the schema rather
+   than a promise in a prompt.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import (
+    ARRAY,
+    BigInteger,
+    CheckConstraint,
+    Computed,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    Numeric,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy import text as sa_text
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.core.db import Base
+
+
+class DocumentBlob(Base):
+    """One physical file, deduplicated by sha256."""
+
+    __tablename__ = "document_blobs"
+    __table_args__ = (
+        CheckConstraint(
+            "extraction_state IN ('pending','extracting','extracted','failed','skipped')",
+            name="ck_document_blobs_state",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    storage_backend: Mapped[str] = mapped_column(String(20), nullable=False, server_default="local")
+    storage_key: Mapped[str] = mapped_column(Text, nullable=False)
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    language: Mapped[str] = mapped_column(String(5), nullable=False, server_default="ar")
+    extraction_state: Mapped[str] = mapped_column(String(20), nullable=False, server_default="pending")
+    extraction_error: Mapped[str | None] = mapped_column(Text)
+    extracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # The ingest quality block, verbatim, plus the counters worth querying.
+    # On the blob because extraction happens once per blob: every student who
+    # uploaded this file shares the same result.
+    quality: Mapped[dict | None] = mapped_column(JSONB)
+    quality_level: Mapped[str | None] = mapped_column(String(10))
+    numbers_dropped: Mapped[int | None] = mapped_column(Integer)
+    uncertain_numbers: Mapped[int | None] = mapped_column(Integer)
+    mean_confidence: Mapped[float | None] = mapped_column(Numeric(4, 3))
+    pages_without_page_label: Mapped[int | None] = mapped_column(Integer)
+    contract_version: Mapped[str | None] = mapped_column(String(20))
+    source_format: Mapped[str | None] = mapped_column(String(20))
+    pagination: Mapped[str | None] = mapped_column(String(40))
+    extraction: Mapped[dict | None] = mapped_column(JSONB)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class Document(Base):
+    """A student's library entry pointing at a blob."""
+
+    __tablename__ = "documents"
+    __table_args__ = (
+        UniqueConstraint("student_profile_id", "blob_id", name="uq_documents_owner_blob"),
+        CheckConstraint(
+            "kind IN ('textbook','lecture_notes','slides','past_exam','handout','other')",
+            name="ck_documents_kind",
+        ),
+        CheckConstraint("status IN ('uploaded','processing','ready','failed')", name="ck_documents_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    student_profile_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("student_profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="RESTRICT"), nullable=False
+    )
+    subject_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("subjects.id", ondelete="SET NULL")
+    )
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    author: Mapped[str | None] = mapped_column(String(200))
+    edition: Mapped[str | None] = mapped_column(String(50))
+    kind: Mapped[str] = mapped_column(String(30), nullable=False, server_default="textbook")
+    language: Mapped[str] = mapped_column(String(5), nullable=False, server_default="ar")
+    is_primary: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="uploaded")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    blob: Mapped[DocumentBlob] = relationship()
+
+
+class ContentNode(Base):
+    """Chapter / topic tree extracted from a blob.
+
+    One self-referencing table instead of separate chapters and topics tables:
+    a deeper tree is a new `kind` value, not a new table and a migration.
+    """
+
+    __tablename__ = "content_nodes"
+    __table_args__ = (CheckConstraint("kind IN ('chapter','topic','section')", name="ck_content_nodes_kind"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="CASCADE"), nullable=False
+    )
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("content_nodes.id", ondelete="CASCADE")
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(400), nullable=False)
+    page_start: Mapped[int | None] = mapped_column(Integer)
+    page_end: Mapped[int | None] = mapped_column(Integer)
+    confidence: Mapped[float | None] = mapped_column(SmallInteger)
+    source: Mapped[str] = mapped_column(String(20), nullable=False, server_default="heuristic")
+
+
+class DocumentPage(Base):
+    """One page of a blob, with its extracted text."""
+
+    __tablename__ = "document_pages"
+    __table_args__ = (
+        UniqueConstraint("blob_id", "page_number", name="uq_document_pages_number"),
+        CheckConstraint("page_number >= 1", name="ck_document_pages_number_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="CASCADE"), nullable=False
+    )
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    # The number printed on the page, when it could be read. Nullable on
+    # purpose: it is a convenience, never the identity of the page.
+    page_label: Mapped[str | None] = mapped_column(Text)
+    method: Mapped[str | None] = mapped_column(String(10))
+    raw_text: Mapped[str | None] = mapped_column(Text)
+    char_count: Mapped[int | None] = mapped_column(Integer)
+    is_scanned: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
+    ocr_engine: Mapped[str | None] = mapped_column(String(40))
+    ocr_confidence: Mapped[float | None] = mapped_column(SmallInteger)
+    width_pt: Mapped[float | None] = mapped_column(Numeric(8, 2))
+    height_pt: Mapped[float | None] = mapped_column(Numeric(8, 2))
+    mean_confidence: Mapped[float | None] = mapped_column(Numeric(4, 3))
+    gaps: Mapped[list | None] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+
+
+class Segment(Base):
+    """The citation unit. Every answer points at one of these."""
+
+    __tablename__ = "segments"
+    __table_args__ = (
+        UniqueConstraint("blob_id", "page_number", "order_index", name="uq_segments_position"),
+        CheckConstraint("page_number >= 1", name="ck_segments_page_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="CASCADE"), nullable=False
+    )
+    page_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_pages.id", ondelete="CASCADE"), nullable=False
+    )
+    # Denormalised from page_id on purpose: citations must survive a page
+    # rebuild, and every read of a citation needs this without a join.
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    node_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("content_nodes.id", ondelete="SET NULL")
+    )
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    text_normalized: Mapped[str] = mapped_column(Text, nullable=False)
+    char_start: Mapped[int | None] = mapped_column(Integer)
+    char_end: Mapped[int | None] = mapped_column(Integer)
+    token_count: Mapped[int | None] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False, server_default="paragraph")
+    # Printed page number, distinct from page_number. Null when unreadable.
+    page_label: Mapped[str | None] = mapped_column(Text)
+    confidence: Mapped[float | None] = mapped_column(Numeric(4, 3))
+    bbox: Mapped[list[float] | None] = mapped_column(ARRAY(Float))
+    # The rectangle a client cuts a crop from, for content we will not state
+    # ourselves. PDF points, origin top-left, page coordinates. Never pixels.
+    crop_bbox: Mapped[list[float] | None] = mapped_column(ARRAY(Float))
+    # The extractor's own paragraph grouping. Null means it had none, which is
+    # not the same as "all in one block" and must not become an empty string.
+    block_id: Mapped[str | None] = mapped_column(String(64))
+    reading_order: Mapped[int | None] = mapped_column(Integer)
+    heading_level: Mapped[int | None] = mapped_column(SmallInteger)
+    flags: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, server_default=sa_text("'{}'::text[]")
+    )
+    table_data: Mapped[dict | None] = mapped_column(JSONB)
+    source_meta: Mapped[dict | None] = mapped_column(JSONB)
+    # The contract's own segment id, e.g. "<blob>:p0007:s003".
+    external_id: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    # Generated by Postgres in migration 0003; modelled so it is not seen as drift.
+    tsv: Mapped[str | None] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('simple', text_normalized)", persisted=True)
+    )
+
+
+class Chunk(Base):
+    """A retrieval unit, built from one or more segments.
+
+    page_number stays here too. A chunk that spans a page break keeps the page
+    it starts on, and its segments keep the exact pages of the quoted text.
+    """
+
+    __tablename__ = "chunks"
+    __table_args__ = (
+        UniqueConstraint("blob_id", "page_number", "order_index", name="uq_chunks_position"),
+        CheckConstraint("page_number >= 1", name="ck_chunks_page_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="CASCADE"), nullable=False
+    )
+    segment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("segments.id", ondelete="CASCADE"), nullable=False
+    )
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    text_normalized: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    tsv: Mapped[str | None] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('simple', text_normalized)", persisted=True)
+    )
+
+
+class ContentJob(Base):
+    """Pipeline work queue. Idempotent per (blob, stage)."""
+
+    __tablename__ = "content_jobs"
+    __table_args__ = (
+        UniqueConstraint("blob_id", "stage", name="uq_content_jobs_blob_stage"),
+        CheckConstraint(
+            "stage IN ('download','extract_text','ocr','detect_structure','segment',"
+            "'embed','index','ingest')",
+            name="ck_content_jobs_stage",
+        ),
+        CheckConstraint(
+            "status IN ('queued','running','done','failed','skipped')",
+            name="ck_content_jobs_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="CASCADE"), nullable=False
+    )
+    stage: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="queued")
+    attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="3")
+    error: Mapped[str | None] = mapped_column(Text)
+    progress_pct: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    result: Mapped[dict | None] = mapped_column(JSONB)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

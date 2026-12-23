@@ -1,0 +1,48 @@
+[project]
+name = "final-backend"
+version = "0.1.0"
+description = "Final - Arabic-first academic platform. API and content pipeline."
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "sqlalchemy>=2.0.30",
+  "alembic>=1.13",
+  "psycopg[binary]>=3.2",
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "pyjwt>=2.8",
+  "bcrypt>=4.1",
+  "python-multipart>=0.0.9",
+  "email-validator>=2.1",
+  "jsonschema>=4.21",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.5"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "ingest/tests", "final_engine/tests"]
+addopts = "-q"
+markers = ["slow: exercises real OCR and takes seconds"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+# Vendored third-party package. Its tests run in our suite; its code is not ours
+# to restyle, and reformatting it would make upstream diffs unreadable.
+extend-exclude = ["ingest", "final_engine"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# B008: FastAPI's Depends()/Header() in defaults is the framework's idiom.
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# Migrations carry long SQL; wrapping it hurts readability.
+"migrations/**" = ["E501"]
+"tests/**" = ["E501"]
+# Vendored third-party package: its tests run, but it is not our code to
+# restyle. Reformatting it would make every future upstream diff unreadable.
+"ingest/**" = ["E501", "E741", "F401", "B905", "F841", "UP035", "UP037"]
+"final_engine/**" = ["E501", "E741", "F401", "B905", "F841", "UP035", "UP037"]

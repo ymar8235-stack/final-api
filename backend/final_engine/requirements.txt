@@ -1,0 +1,18 @@
+# Core (required). Zero paid APIs, zero accounts, zero keys.
+# Everything below is free and open source; nothing here calls a paid service.
+numpy==2.2.6
+
+# Optional extra: dense retrieval. Without it the engine runs BM25-only and the
+# package stays ~15 MB. See INTEGRATION.md "What degrades without the extra".
+#   pip install final-engine[dense]
+# sentence-transformers==6.3.0
+#   pulls torch==2.14.1+cpu (CPU wheel, ~200 MB), transformers==5.20.2,
+#   tokenizers==0.23.3, huggingface-hub==1.31.0, scipy==1.15.3, scikit-learn==1.7.2
+#
+# Models (downloaded on first run, then cached; no key needed):
+#   intfloat/multilingual-e5-small   ~471 MB   (dense retrieval, MIT licence)
+#   faster-whisper "small"           ~484 MB   (speech -> text; NOT part of this
+#                                               package, the caller sends a transcript)
+#
+# Test-only:
+#   jsonschema==4.26.0

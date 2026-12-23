@@ -1,0 +1,134 @@
+"""Profile and subject writes.
+
+No function here takes a user id or a profile id. Identity comes from the
+session through app.access.door, which is the only place that resolves who the
+caller is. A write cannot be aimed at another student because there is no
+argument in which to aim it.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.access import door
+from app.core.errors import Conflict, ValidationFailed
+from app.modules.academic.models import Assessment, ClassSession, StudentProfile, Subject
+from app.modules.academic.schemas import AcademicProfileIn, AssessmentIn, SessionIn, SubjectIn
+from app.modules.catalog import service as catalog_service
+
+
+def upsert_profile(db: Session, payload: AcademicProfileIn) -> StudentProfile:
+    country = catalog_service.get_country_by_iso2(db, payload.country_code)
+
+    university = faculty = department = programme = curriculum = None
+    if payload.university_slug:
+        university = catalog_service.resolve_university(db, payload.university_slug, payload.country_code)
+    if payload.faculty_slug:
+        if university is None:
+            raise ValidationFailed("faculty_slug requires university_slug")
+        faculty = catalog_service.resolve_faculty(db, university.id, payload.faculty_slug)
+    if payload.department_slug:
+        if faculty is None:
+            raise ValidationFailed("department_slug requires faculty_slug")
+        department = catalog_service.resolve_department(db, faculty.id, payload.department_slug)
+    if payload.programme_slug:
+        if department is None:
+            raise ValidationFailed("programme_slug requires department_slug")
+        programme = catalog_service.resolve_programme(db, department.id, payload.programme_slug)
+    if programme is not None:
+        curriculum = catalog_service.resolve_curriculum(db, programme.id, payload.curriculum_version)
+
+    profile = door.find_profile(db)
+    if profile is None:
+        profile = StudentProfile(user_id=door.student_id(db))
+        db.add(profile)
+
+    profile.country_id = country.id if country else None
+    profile.university_id = university.id if university else None
+    profile.faculty_id = faculty.id if faculty else None
+    profile.department_id = department.id if department else None
+    profile.programme_id = programme.id if programme else None
+    profile.curriculum_id = curriculum.id if curriculum else None
+
+    profile.university_name_raw = payload.university_name_raw or (university.name_ar if university else None)
+    profile.faculty_name_raw = payload.faculty_name_raw or (faculty.name_ar if faculty else None)
+    profile.department_name_raw = payload.department_name_raw or (department.name_ar if department else None)
+    # Unlisted = the student typed a name we have no catalogue row for.
+    profile.needs_catalog_review = university is None
+
+    profile.current_level = payload.current_level
+    profile.current_term_index = payload.current_term_index
+    profile.academic_year = payload.academic_year
+    profile.credit_hours_required = payload.credit_hours_required or (
+        programme.total_credit_hours if programme else None
+    )
+    profile.credit_hours_completed = payload.credit_hours_completed
+    profile.gpa = payload.gpa
+    profile.gpa_scale = payload.gpa_scale
+    profile.goal_kind = payload.goal_kind
+    profile.goal = payload.goal
+    profile.target_gpa = payload.target_gpa
+
+    db.commit()
+    db.refresh(profile)
+    return profile
+
+
+def add_subject(db: Session, payload: SubjectIn) -> Subject:
+    profile = door.require_profile(db)
+    title_ar = payload.title_ar.strip()
+    term_index = payload.term_index or profile.current_term_index
+    academic_year = payload.academic_year or profile.academic_year
+
+    duplicate = db.scalar(
+        select(Subject.id).where(
+            Subject.student_profile_id == profile.id,
+            Subject.academic_year.is_not_distinct_from(academic_year),
+            Subject.term_index.is_not_distinct_from(term_index),
+            Subject.title_ar == title_ar,
+        )
+    )
+    if duplicate:
+        raise Conflict("this subject is already in your list for that term")
+
+    subject = Subject(
+        student_profile_id=profile.id,
+        course_id=payload.course_id,
+        code=payload.code,
+        title_ar=title_ar,
+        title_en=payload.title_en,
+        # title_ar_normalized is filled by the trg_subjects_normalize trigger.
+        title_ar_normalized="",
+        credit_hours=payload.credit_hours,
+        level=payload.level or profile.current_level,
+        term_index=term_index,
+        academic_year=academic_year,
+        instructor=payload.instructor,
+        color_hex=payload.color_hex,
+        notes=payload.notes,
+    )
+    db.add(subject)
+    db.commit()
+    db.refresh(subject)
+    return subject
+
+
+def add_session(db: Session, subject_id: uuid.UUID, payload: SessionIn) -> ClassSession:
+    subject = door.get_subject(db, subject_id)
+    session = ClassSession(subject_id=subject.id, **payload.model_dump())
+    db.add(session)
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+def add_assessment(db: Session, subject_id: uuid.UUID, payload: AssessmentIn) -> Assessment:
+    subject = door.get_subject(db, subject_id)
+    assessment = Assessment(subject_id=subject.id, **payload.model_dump())
+    db.add(assessment)
+    db.commit()
+    db.refresh(assessment)
+    return assessment

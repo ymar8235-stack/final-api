@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>فينال · اسأل كتابك</title>
+<style>
+  :root {
+    --ink: #16211c; --muted: #5d6b63; --line: #dfe5e0;
+    --bg: #f7f8f6; --card: #ffffff; --accent: #1f6f5c; --accent-soft: #e7f1ee;
+    --warn: #8a5a00; --warn-soft: #fdf3dd;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: "Noto Kufi Arabic", "Noto Sans Arabic", "Segoe UI", Tahoma, sans-serif;
+    line-height: 1.75; -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 32px 20px 72px; }
+  header h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: 0; }
+  header p { margin: 0 0 28px; color: var(--muted); font-size: 15px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: 16px; padding: 20px; margin-bottom: 16px;
+  }
+  .card h2 { font-size: 15px; margin: 0 0 14px; color: var(--muted); font-weight: 600; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  button {
+    font: inherit; border: 0; border-radius: 12px; padding: 12px 20px;
+    background: var(--accent); color: #fff; cursor: pointer; font-weight: 600;
+  }
+  button.ghost { background: var(--accent-soft); color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=file] { display: none; }
+  input[type=text] {
+    font: inherit; width: 100%; padding: 13px 15px; border-radius: 12px;
+    border: 1px solid var(--line); background: #fff; color: var(--ink);
+  }
+  input[type=text]:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .status { font-size: 14px; color: var(--muted); margin-top: 12px; min-height: 22px; }
+  .bar { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; margin-top: 10px; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .4s; }
+  .answer { white-space: pre-wrap; font-size: 17px; }
+  .cite {
+    border-inline-start: 3px solid var(--accent); background: var(--accent-soft);
+    border-radius: 10px; padding: 12px 14px; margin-top: 12px;
+  }
+  .cite .page {
+    display: inline-block; background: var(--accent); color: #fff; font-size: 12px;
+    padding: 2px 10px; border-radius: 99px; margin-bottom: 8px; font-weight: 600;
+  }
+  .cite blockquote { margin: 0; font-size: 15px; color: #24403a; }
+  .cite .src { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .refusal { background: var(--warn-soft); border-radius: 12px; padding: 14px 16px; color: var(--warn); }
+  .refusal.end { background: var(--accent-soft); color: var(--accent); }
+  .quality { font-size: 13px; color: var(--warn); background: var(--warn-soft);
+             border-radius: 10px; padding: 10px 12px; margin-top: 12px; }
+  .hidden { display: none; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 99px;
+         background: var(--accent); margin-inline-end: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>اسأل كتابك</h1>
+    <p>ارفع مذكرتك، واسأل بالعامية. كل إجابة بتيجي مع الصفحة والاقتباس من الكتاب نفسه.</p>
+  </header>
+
+  <div class="card">
+    <h2>1 · الكتاب</h2>
+    <div class="row">
+      <button id="pick">اختار ملف PDF</button>
+      <button id="sample" class="ghost">جرّب بمذكرة جاهزة</button>
+      <input type="file" id="file" accept="application/pdf">
+    </div>
+    <div class="status" id="status"></div>
+    <div class="bar hidden" id="barwrap"><div class="bar"><i id="bar"></i></div></div>
+    <div class="quality hidden" id="quality"></div>
+  </div>
+
+  <div class="card hidden" id="askcard">
+    <h2>2 · السؤال</h2>
+    <input type="text" id="q" placeholder="مثال: إيه تعريف شدة التيار الكهربائي؟">
+    <div class="row" style="margin-top:12px">
+      <button id="ask">اسأل</button>
+    </div>
+    <div class="hint">جرّب كمان: «ما هو قانون أوم؟» أو «ما هي عاصمة فرنسا؟» عشان تشوف الرفض.</div>
+  </div>
+
+  <div class="card hidden" id="answercard">
+    <h2>الإجابة</h2>
+    <div id="answer"></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = null, documentId = null, ready = false;
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (token) headers['authorization'] = 'Bearer ' + token;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const text = await res.text();
+  const body = text ? JSON.parse(text) : null;
+  if (!res.ok) {
+    const msg = body && body.error ? body.error.message : ('HTTP ' + res.status);
+    throw new Error(msg);
+  }
+  return body;
+}
+
+async function bootstrap() {
+  const email = 'demo' + Math.random().toString(36).slice(2, 10) + '@example.com';
+  const auth = await api('/v1/auth/signup', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email, password: 'demo-password-123', display_name: 'طالب', locale: 'ar' })
+  });
+  token = auth.tokens.access_token;
+  await api('/v1/me/academic-profile', {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      university_slug: 'cairo-university', faculty_slug: 'engineering',
+      department_slug: 'computer-engineering', current_level: 1, current_term_index: 1
+    })
+  });
+}
+
+function clearAnswer() {
+  // A previous answer, and its citation cards, must never sit under a new
+  // question or a new book. Stale citations next to a fresh refusal read as the
+  // app contradicting itself.
+  $('answer').innerHTML = '';
+  $('answercard').classList.add('hidden');
+}
+
+function setStatus(text, progress) {
+  $('status').textContent = text;
+  if (progress === undefined) { $('barwrap').classList.add('hidden'); return; }
+  $('barwrap').classList.remove('hidden');
+  $('bar').style.width = Math.max(4, progress) + '%';
+}
+
+async function upload(blob, filename) {
+  clearAnswer();
+  $('pick').disabled = true; $('sample').disabled = true;
+  setStatus('بنرفع الملف…', 5);
+  const fd = new FormData();
+  fd.append('file', blob, filename);
+  fd.append('kind', 'lecture_notes');
+  fd.append('title', 'مذكرة الفيزياء');
+  const up = await api('/v1/library/documents', { method: 'POST', body: fd });
+  documentId = up.document_id;
+
+  if (up.status === 'ready') { await afterReady(); return; }
+
+  setStatus('بنقرا الكتاب… الصفحات بتتعالج واحدة واحدة.', 20);
+  for (let i = 0; i < 120; i++) {
+    await new Promise(r => setTimeout(r, 1200));
+    const job = await api('/v1/library/jobs/' + up.job_id);
+    if (job.status === 'done') { await afterReady(); return; }
+    if (job.status === 'failed') { setStatus('فشلت المعالجة: ' + (job.error || '')); return; }
+    setStatus('بنقرا الكتاب… ' + (job.progress_pct || 20) + '%', Math.max(20, job.progress_pct));
+  }
+  setStatus('خد وقت أطول من المتوقع.');
+}
+
+async function afterReady() {
+  const doc = await api('/v1/library/documents/' + documentId);
+  ready = true;
+  setStatus('جاهز · ' + doc.page_count + ' صفحة.');
+  if (doc.quality && doc.quality.warnings && doc.quality.warnings.length) {
+    $('quality').classList.remove('hidden');
+    $('quality').textContent = 'ملاحظات على الملف: ' + doc.quality.warnings.join(' ');
+  }
+  $('askcard').classList.remove('hidden');
+  $('pick').disabled = false; $('sample').disabled = false;
+}
+
+async function ask() {
+  const question = $('q').value.trim();
+  if (!question) return;
+  $('ask').disabled = true;
+  clearAnswer();
+  $('answercard').classList.remove('hidden');
+  $('answer').innerHTML = '<span class="dot"></span>بندور في الكتاب…';
+  try {
+    const body = await api('/v1/study/ask', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ question, document_id: documentId })
+    });
+    render(body);
+  } catch (e) {
+    $('answer').textContent = 'حصل خطأ: ' + e.message;
+  } finally {
+    $('ask').disabled = false;
+  }
+}
+
+function render(body) {
+  const out = [];
+  if (body.status === 'answered') {
+    out.push('<div class="answer">' + escapeHtml(body.message) + '</div>');
+    for (const c of body.citations) {
+      out.push(
+        '<div class="cite"><span class="page">' + escapeHtml(c.display_page) + '</span>' +
+        '<blockquote>' + escapeHtml(c.quote) + '</blockquote>' +
+        '<div class="src">' + escapeHtml(c.document_title) + '</div></div>'
+      );
+    }
+  } else {
+    const r = body.refusal || {};
+    const cls = r.is_failure === false ? 'refusal end' : 'refusal';
+    out.push('<div class="' + cls + '">' + escapeHtml(r.label || 'مش قادر أجاوب') + '</div>');
+    out.push('<div class="answer" style="margin-top:12px">' + escapeHtml(body.message) + '</div>');
+    if (r.nearest && r.nearest.length) {
+      out.push('<div class="hint">أقرب صفحات:</div>');
+      for (const p of r.nearest) {
+        out.push('<div class="cite"><span class="page">' + escapeHtml(p.display_page) +
+                 '</span><div class="src">' + escapeHtml(p.document_title) + '</div></div>');
+      }
+    }
+  }
+  $('answer').innerHTML = out.join('');
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+$('pick').onclick = () => $('file').click();
+$('file').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try { await upload(f, f.name); } catch (err) { setStatus('حصل خطأ: ' + err.message); }
+};
+$('sample').onclick = async () => {
+  try {
+    const res = await fetch('/demo/sample.pdf');
+    const blob = await res.blob();
+    await upload(blob, 'sample.pdf');
+  } catch (err) { setStatus('حصل خطأ: ' + err.message); }
+};
+$('ask').onclick = ask;
+$('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
+
+(async function init() {
+  try {
+    await bootstrap();
+    setStatus('جاهز. اختار ملف أو جرّب المذكرة الجاهزة.');
+    // ?autorun=1 makes the page drive itself, so a screenshot can show the
+    // real end state without anyone clicking.
+    const p = new URLSearchParams(location.search);
+    if (p.get('autorun') === '1') {
+      const res = await fetch('/demo/sample.pdf');
+      await upload(await res.blob(), 'sample.pdf');
+      $('q').value = p.get('q') || 'إيه تعريف شدة التيار الكهربائي؟';
+      await ask();
+      const q2 = p.get('q2');
+      if (q2) {
+        $('q').value = q2;
+        await ask();
+      }
+    }
+  } catch (e) {
+    setStatus('تعذر التهيئة: ' + e.message);
+  }
+})();
+</script>
+</body>
+</html>

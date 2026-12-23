@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://final.example/schemas/answer.json",
+  "title": "Final engine answer object",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "text", "citations", "binding", "intent", "followup", "refusal", "session_state"],
+  "properties": {
+    "status": {
+      "enum": ["answered", "refused"],
+      "description": "answered = every claim below carries a page and a quote. refused = the material does not answer it; citations is empty."
+    },
+    "text": {"type": "string", "minLength": 1},
+    "citations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["page", "page_label", "heading", "quote"],
+        "properties": {
+          "page": {"type": "integer", "minimum": 1, "description": "1-based page index inside the uploaded file."},
+          "page_label": {"type": ["string", "null"], "description": "Number printed on the page, when the extraction lane supplies it. null = unknown, never a guess."},
+          "heading": {"type": "string"},
+          "quote": {"type": "string", "minLength": 1, "description": "Verbatim sentence from that page."}
+        }
+      }
+    },
+    "binding": {
+      "type": ["object", "null"],
+      "description": "Set on a follow-up: the entity the pronoun in the student's message was bound to.",
+      "additionalProperties": false,
+      "required": ["label", "page", "page_label"],
+      "properties": {
+        "label": {"type": "string", "minLength": 1},
+        "page": {"type": "integer", "minimum": 1},
+        "page_label": {"type": ["string", "null"]}
+      }
+    },
+    "intent": {
+      "enum": ["define", "question", "causal", "howto", "compare", "summary", "quiz", "plan", "nextstep", "refused"]
+    },
+    "followup": {"type": "boolean"},
+    "refusal": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["reason", "unknown", "nearest"],
+      "properties": {
+        "reason": {
+          "enum": ["term_not_in_book", "core_term_missing", "low_coverage", "no_terms",
+                   "no_candidates", "no_evidence", "end_of_material", "no_citation"]
+        },
+        "unknown": {"type": "array", "items": {"type": "string"}},
+        "nearest": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["page", "page_label", "heading", "snippet"],
+            "properties": {
+              "page": {"type": "integer"},
+              "page_label": {"type": ["string", "null"]},
+              "heading": {"type": "string"},
+              "snippet": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "session_state": {
+      "type": "object",
+      "description": "Opaque to the caller: store it and pass it back on the next turn.",
+      "required": ["turns", "topic_terms", "topic_text", "last_page", "last_heading", "last_quote", "entity"],
+      "properties": {
+        "turns": {"type": "array"},
+        "topic_terms": {"type": "array", "items": {"type": "string"}},
+        "topic_text": {"type": "string"},
+        "last_page": {"type": ["integer", "null"]},
+        "last_heading": {"type": "string"},
+        "last_quote": {"type": "string"},
+        "entity": {
+          "type": ["object", "null"],
+          "properties": {
+            "term": {"type": ["string", "null"]},
+            "label": {"type": ["string", "null"]},
+            "page": {"type": ["integer", "null"]},
+            "page_label": {"type": ["string", "null"]}
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "answered"}}},
+      "then": {"properties": {"refusal": {"type": "null"}, "citations": {"minItems": 1}}}
+    },
+    {
+      "if": {"properties": {"status": {"const": "refused"}}},
+      "then": {
+        "properties": {
+          "refusal": {"type": "object"},
+          "citations": {"maxItems": 0}
+        }
+      }
+    }
+  ]
+}

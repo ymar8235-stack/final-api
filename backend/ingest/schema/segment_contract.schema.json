@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://final.app/schema/segment_contract-1.0.json",
+  "title": "Final ingest contract",
+  "type": "object",
+  "required": ["document", "pages", "segments", "quality"],
+  "additionalProperties": false,
+  "properties": {
+    "document": {
+      "type": "object",
+      "required": ["id", "schema_version", "source_file", "format", "page_count",
+                   "language", "direction", "pagination", "extraction", "created_at", "warnings"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "description": "caller-supplied document id"},
+        "schema_version": {"type": "string"},
+        "source_file": {"type": "string"},
+        "format": {"type": "string", "enum": ["pdf", "docx", "pptx", "image"]},
+        "sha256": {"type": ["string", "null"]},
+        "bytes": {"type": ["integer", "null"]},
+        "page_count": {"type": "integer", "minimum": 1},
+        "language": {"type": "string"},
+        "direction": {"type": "string", "enum": ["rtl", "ltr"]},
+        "pagination": {"type": "string"},
+        "extraction": {
+          "type": "object",
+          "required": ["method"],
+          "properties": {
+            "method": {"type": "string"},
+            "engine": {"type": ["string", "null"]},
+            "model": {"type": ["string", "null"]},
+            "dpi": {"type": ["integer", "null"]}
+          }
+        },
+        "created_at": {"type": "string"},
+        "warnings": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["page", "page_label", "method", "segments", "gaps"],
+        "properties": {
+          "page": {"type": "integer", "minimum": 1},
+          "page_label": {
+            "type": ["string", "null"],
+            "description": "printed page number as it appears on the page; null when it could not be read"
+          },
+          "method": {"type": "string", "enum": ["text", "ocr", "native"]},
+          "width_pt": {"type": "number"},
+          "height_pt": {"type": "number"},
+          "width_px": {"type": ["integer", "null"]},
+          "height_px": {"type": ["integer", "null"]},
+          "segments": {"type": "integer", "minimum": 0},
+          "mean_confidence": {"type": ["number", "null"]},
+          "gaps": {
+            "type": "array",
+            "description": "everything this page could not read, with a reason",
+            "items": {
+              "type": "object",
+              "required": ["type", "note"],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": ["figure", "table", "low_confidence_text", "numbers_dropped",
+                           "uncertain_numbers", "page_label_missing"]
+                },
+                "note": {"type": "string"},
+                "bbox": {"type": ["array", "null"], "items": {"type": "number"}},
+                "count": {"type": "integer"},
+                "numbers": {"type": "array", "items": {"type": "string"}},
+                "items": {
+                  "type": "array",
+                  "description": "one entry per number that could not be placed, with its bbox",
+                  "items": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                      "text": {"type": "string"},
+                      "bbox": {"type": ["array", "null"], "items": {"type": "number"}}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "document_id", "page", "page_label", "kind", "text",
+                     "confidence", "bbox", "reading_order", "chapter", "section",
+                     "flags", "source"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^.+:p[0-9]{4}:s[0-9]{3,}$"},
+          "document_id": {"type": "string"},
+          "page": {"type": "integer", "minimum": 1},
+          "page_label": {"type": ["string", "null"]},
+          "kind": {
+            "type": "string",
+            "enum": ["title", "heading", "paragraph", "list_item", "definition", "equation",
+                     "table", "table_row", "figure", "figure_caption", "footnote", "header",
+                     "footer", "page_number", "unreadable"]
+          },
+          "text": {"type": "string"},
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+          "bbox": {
+            "type": ["array", "null"],
+            "items": {"type": "number"},
+            "minItems": 4,
+            "maxItems": 4,
+            "description": "[x0, y0, x1, y1] in PDF points (1/72 inch), origin top-left of the page, x growing right and y growing down; null for native DOCX/PPTX, which have no page geometry. These are page coordinates, never pixels: multiply by (dpi/72) for a raster crop."
+          },
+          "crop_bbox": {
+            "type": ["array", "null"],
+            "items": {"type": "number"},
+            "minItems": 4,
+            "maxItems": 4,
+            "description": "same as bbox, same coordinate space (PDF points, origin top-left); the field a client should cut a crop from"
+          },
+          "block_id": {
+            "type": ["string", "null"],
+            "description": "segments that the engine itself grouped as one block (PDF text block, or Tesseract block.paragraph) share this id; null when the engine gives no block structure. Clients that need paragraph-sized evidence should group on this field, not on geometry."
+          },
+          "reading_order": {"type": "integer", "minimum": 1},
+          "chapter": {"type": ["string", "null"]},
+          "section": {"type": ["string", "null"]},
+          "heading_level": {"type": ["integer", "null"], "minimum": 1, "maximum": 6},
+          "flags": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["low_confidence", "mostly_non_arabic", "not_read",
+                       "text_reversed_repaired", "table_over_segmented"]
+            }
+          },
+          "table": {
+            "type": "object",
+            "properties": {
+              "table_id": {"type": ["string", "null"]},
+              "row": {"type": ["integer", "null"]},
+              "header": {"type": ["array", "null"], "items": {"type": "string"}},
+              "rows": {"type": ["integer", "null"], "description": "container only; null on a table_row"},
+              "cols": {"type": ["integer", "null"], "description": "container only; null on a table_row"},
+              "cells": {
+                "description": "on a table container: the full matrix (array of rows). On a table_row: that row's flat list of cell values.",
+                "oneOf": [
+                  {"type": "array", "items": {"type": "string"}},
+                  {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}
+                ]
+              },
+              "parsed": {"type": "boolean"}
+            }
+          },
+          "source": {"type": "object", "additionalProperties": true}
+        }
+      }
+    },
+    "quality": {
+      "type": "object",
+      "required": ["segments", "kinds", "mean_confidence", "pages_with_gaps",
+                   "numbers_detected", "numbers_dropped", "uncertain_numbers"],
+      "properties": {
+        "segments": {"type": "integer"},
+        "kinds": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "mean_confidence": {"type": ["number", "null"]},
+        "low_confidence_segments": {"type": "integer"},
+        "unreadable_segments": {"type": "integer"},
+        "figures_not_read": {"type": "integer"},
+        "tables_parsed": {"type": "integer"},
+        "tables_unparsed": {"type": "integer"},
+        "pages_with_gaps": {"type": "integer"},
+        "pages_without_page_label": {"type": "integer"},
+        "numbers_detected": {"type": "integer"},
+        "numbers_dropped": {"type": "integer"},
+        "uncertain_numbers": {"type": "integer"},
+        "pages_with_dropped_numbers": {"type": "integer"},
+        "numbers_dropped_warning": {"type": ["string", "null"]},
+        "uncertain_numbers_warning": {"type": ["string", "null"]},
+        "numeric_repairs": {"type": "integer"},
+        "numeric_repair_sample": {"type": "array"}
+      }
+    }
+  }
+}
