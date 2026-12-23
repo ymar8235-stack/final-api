@@ -61,6 +61,16 @@ def intake_blob(*, data: bytes, sha256: str, mime_type: str, filename: str) -> I
             session.add(blob)
             session.commit()
             session.refresh(blob)
+        elif not storage.exists(blob.storage_key):
+            # The row survived but the bytes did not. That is the normal case on
+            # an ephemeral disk: every restart wipes the files while the database
+            # keeps pointing at them, so a dedupe hit on the same book would hand
+            # back a job whose file is gone and the worker would fail with
+            # "stored file is missing" for ever. Re-write the bytes we were just
+            # given and let the job run again.
+            storage.save_bytes(data, sha256, storage.suffix_for(mime_type, filename))
+            blob.extraction_state = "pending"
+            session.commit()
 
         already_extracted = blob.extraction_state == "extracted"
 
