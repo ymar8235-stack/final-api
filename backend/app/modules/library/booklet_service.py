@@ -133,6 +133,24 @@ def request(
     return job, True
 
 
+def ready_for(db: Session, document_id: uuid.UUID) -> tuple[int, bool]:
+    """How many chapters are readable, and whether a whole-book row exists.
+
+    One query, because the library list needs this for every book on the shelf
+    and a client on a metered connection should not ask per book.
+    """
+    from sqlalchemy import func
+
+    rows = db.execute(
+        select(BookletJob.chapter_n, func.count(BookletJob.id))
+        .where(BookletJob.document_id == document_id, BookletJob.status == "done")
+        .group_by(BookletJob.chapter_n)
+    ).all()
+    chapters = sum(count for chapter_n, count in rows if chapter_n is not None)
+    has_booklet = any(chapter_n is None for chapter_n, _ in rows)
+    return chapters, has_booklet
+
+
 def chapter_payload(job: BookletJob, document_id: uuid.UUID) -> dict | None:
     """The structured chapter, in the shape the app can act on.
 

@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # queue is drained by the process that receives the request. Safe to run
     # alongside a separate worker: claim() uses FOR UPDATE SKIP LOCKED.
     booklet_worker_inline: bool = False
+    # Wall-clock budget for one chapter job, model calls included. Past this the
+    # job fails with a sentence the student can read instead of a spinner.
+    booklet_deadline_seconds: int = 240
     ingest_engine: str = "auto"
     ingest_dpi: int = 300
     ingest_ocr_lang: str = "ara"

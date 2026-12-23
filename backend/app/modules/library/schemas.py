@@ -43,6 +43,12 @@ class DocumentOut(BaseModel):
     language: str
     status: str
     page_count: int | None = None
+    # The library row has to tell «الفصل جاهز» from «اعمل الفصل» without asking
+    # once per book: chapters_ready counts readable chapters, has_booklet says a
+    # whole-book PDF exists. A whole-book row with no chapters reads 0 / true,
+    # the transient state while a book job runs.
+    chapters_ready: int = 0
+    has_booklet: bool = False
     quality: QualityOut | None = None
     job: JobOut | None = None
     created_at: datetime

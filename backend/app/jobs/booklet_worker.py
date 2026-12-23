@@ -187,6 +187,12 @@ def run_one() -> bool:
             job.result = {"chapters": already + [chapter]}
             session.commit()
 
+        # A chapter that cannot finish in a few minutes cannot fail usefully
+        # either: the student is watching a spinner and the row is stuck in
+        # `running`. The deadline is wall clock for the whole chain.
+        deadline = int(getattr(settings, "booklet_deadline_seconds", 240) or 240)
+        llm.start_deadline(deadline)
+        started_build = time.time()
         try:
             model = booklet_agent.build_booklet(
                 segments,
@@ -201,11 +207,15 @@ def run_one() -> bool:
                 on_progress=lambda stage, pct: _progress(session, job.id, stage=stage, pct=pct),
             )
         except llm.LLMError as exc:
-            # Every model in the chain failed. The student gets a sentence; the
-            # operator gets the attempts, so "gemini-3.8-flash 503 UNAVAILABLE"
-            # is in the row and not only in the logs.
-            _fail(session, job, MODEL_UNAVAILABLE, str(exc))
+            # Every model in the chain failed, or the deadline ran out. The
+            # student gets a sentence; the operator gets the attempts and the
+            # time they took, so "gemini-3.8-flash 503 UNAVAILABLE" is in the row
+            # and not only in the logs.
+            took = round(time.time() - started_build, 1)
+            _fail(session, job, MODEL_UNAVAILABLE, f"{exc} | {took}s of {deadline}s")
             return True
+        finally:
+            llm.clear_deadline()
         _progress(session, job.id, stage="rendering", pct=85)
 
         # to_pdf_balanced picks the engine from configuration and re-renders once

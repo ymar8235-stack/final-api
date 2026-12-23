@@ -227,6 +227,30 @@ def _anthropic(system: str, messages: list[dict], *, json_mode: bool, temperatur
         raise LLMError(f"unexpected provider shape: {json.dumps(data)[:400]}") from exc
 
 
+# A chapter that has not answered in a few minutes is not going to. The deadline
+# is wall clock for the whole job, not per call, because three models times two
+# retries times a long timeout is eighteen minutes of a student watching a
+# spinner. Whoever runs a job calls `start_deadline()` first.
+_DEADLINE: float | None = None
+_DEADLINE_SECONDS = 0
+
+
+def start_deadline(seconds: int = 240) -> None:
+    """Bound the whole chain, not just each request."""
+    global _DEADLINE, _DEADLINE_SECONDS
+    _DEADLINE = time.time() + max(30, int(seconds))
+    _DEADLINE_SECONDS = int(seconds)
+
+
+def clear_deadline() -> None:
+    global _DEADLINE
+    _DEADLINE = None
+
+
+def remaining() -> float | None:
+    return None if _DEADLINE is None else _DEADLINE - time.time()
+
+
 def complete(
     prompt: str,
     *,
@@ -234,8 +258,8 @@ def complete(
     json_mode: bool = True,
     temperature: float = 0.2,
     max_tokens: int = 8192,
-    timeout: int = 180,
-    retries: int = 2,
+    timeout: int = 60,
+    retries: int = 1,
 ) -> str:
     """One completion, down the configured chain.
 
@@ -256,8 +280,15 @@ def complete(
     attempts: list[str] = []
     last: Exception | None = None
     for model in _chain():
+        left = remaining()
+        if left is not None and left <= 5:
+            break
         _model_override(model)
         for attempt in range(retries + 1):
+            left = remaining()
+            if left is not None and left <= 5:
+                break
+            per_call = timeout if left is None else int(min(timeout, max(10, left)))
             try:
                 return call(
                     system,
@@ -265,7 +296,7 @@ def complete(
                     json_mode=json_mode,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    timeout=timeout,
+                    timeout=per_call,
                 )
             except LLMHTTPError as exc:
                 last = exc
@@ -286,7 +317,8 @@ def complete(
                 if attempt < retries:
                     time.sleep(2 * (attempt + 1))
     _model_override("")
-    raise LLMError("every model in the chain failed: " + "؛ ".join(attempts)) from last
+    used = f"{_DEADLINE_SECONDS}s" if _DEADLINE_SECONDS else "no deadline"
+    raise LLMError(f"every model in the chain failed ({used}): " + "؛ ".join(attempts)) from last
 
 
 def used_model() -> str:

@@ -67,7 +67,10 @@ def _document_out(db: Session, document: Document) -> DocumentOut:
         .where(ContentJob.blob_id == document.blob_id, ContentJob.stage == "ingest")
         .order_by(ContentJob.created_at.desc())
     )
+    chapters_ready, has_booklet = booklet_service.ready_for(db, document.id)
     return DocumentOut(
+        chapters_ready=chapters_ready,
+        has_booklet=has_booklet,
         id=document.id,
         blob_id=document.blob_id,
         subject_id=document.subject_id,
@@ -324,10 +327,14 @@ def create_booklet(
 
 
 @router.get("/documents/{document_id}/booklet", response_model=BookletJobOut)
-def get_booklet(document_id: uuid.UUID, db: Session = Depends(student_db)):
-    """Poll the booklet job for a document you own."""
+def get_booklet(
+    document_id: uuid.UUID,
+    chapter: int | None = Query(None, ge=1),
+    db: Session = Depends(student_db),
+):
+    """Poll one booklet job: a chapter's, or the whole book's when chapter is omitted."""
     door.get_document(db, document_id)
-    job = booklet_service.get(db, document_id)
+    job = booklet_service.get(db, document_id, chapter)
     if job is None:
         raise NotFound("no booklet has been asked for on this document")
     return _booklet_out(job)
