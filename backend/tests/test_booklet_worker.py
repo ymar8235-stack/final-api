@@ -235,3 +235,20 @@ def test_a_dead_attempt_goes_back_in_the_queue_until_max_attempts(monkeypatch):
 
     worker._fail_or_requeue(uuid.uuid4(), RuntimeError("x"))
     assert "requeued" in calls and "failed" not in calls
+
+
+def test_the_reapers_grace_is_derived_from_the_deadline(monkeypatch):
+    """One constant, one derivation: the grace can never cross the deadline.
+
+    Tonight's reaper was `deadline + 60` written in two places. The moment the
+    deadline moved, one of them was wrong and a live job would have been reaped
+    out from under its own worker.
+    """
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    for deadline in (60, 240, 420, 900):
+        monkeypatch.setattr(settings, "booklet_deadline_seconds", deadline)
+        assert worker.deadline_seconds() == deadline
+        assert worker.reap_grace_seconds() > deadline
+        assert worker.reap_grace_seconds() == deadline + 60

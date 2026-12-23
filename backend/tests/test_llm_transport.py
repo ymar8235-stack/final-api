@@ -476,3 +476,91 @@ def test_an_unparseable_answer_falls_through_to_the_next_model(monkeypatch, stub
     got, model = llm.complete_json_with_model("اكتب", retries=1)
     assert got["thesis"] == "من التاني"
     assert model == "gemini:lite"
+
+
+def test_the_profile_timeout_reaches_the_socket(monkeypatch, stub_factory):
+    """The per-model timeout is the number `urlopen` gets, not the default.
+
+    A 60-second socket timeout on a model that needs 150 is the same class of bug
+    as a per-model extra that silently did not match: the configuration says one
+    thing and the request does another.
+    """
+    stub = stub_factory(answer={"thesis": "x"})
+    monkeypatch.setenv("FINAL_LLM_MODELS", "cloudflare:@cf/zai-org/glm-4.7-flash")
+    monkeypatch.setenv("FINAL_LLM_BASE_URL_CLOUDFLARE", stub.url)
+    monkeypatch.setenv("FINAL_LLM_API_KEY_CLOUDFLARE", "cf-key")
+
+    seen = {}
+    original_post = llm._post
+
+    def post(url, payload, headers, timeout):
+        seen["socket_timeout"] = timeout
+        seen["payload"] = payload
+        return original_post(url, payload, headers, timeout)
+
+    monkeypatch.setattr(llm, "_post", post)
+    llm.start_deadline(420)
+    try:
+        llm.complete_json("اكتب", retries=0)
+    finally:
+        llm.clear_deadline()
+
+    assert seen["socket_timeout"] == 150
+    assert seen["payload"]["max_tokens"] == 3500
+
+
+def test_a_socket_timeout_moves_to_the_next_model_at_once(monkeypatch, stub_factory):
+    """A minute spent is not the weather: the next model gets the rest."""
+    dead = stub_factory(status=503, body={"error": {"status": "TIMEOUT"}})
+    alive = stub_factory(answer={"thesis": "من التاني"})
+    _configure(monkeypatch, base=dead.url, models="slow,fast")
+
+    calls = {"slow": 0}
+    original_post = llm._post
+
+    def post(url, payload, headers, timeout):
+        if "slow" in json.dumps(payload):
+            calls["slow"] += 1
+            raise llm.LLMHTTPError("provider unreachable: timed out", status=0,
+                                   retry_same=False)
+        return original_post(alive.url + "/chat/completions", payload, headers, timeout)
+
+    monkeypatch.setattr(llm, "_post", post)
+    got, model = llm.complete_json_with_model("اكتب", retries=1)
+    assert got["thesis"] == "من التاني"
+    assert model == "gemini:fast"
+    assert calls["slow"] == 1  # asked once, not twice
+
+
+def test_the_per_model_extra_accepts_the_qualified_name(monkeypatch, stub_factory):
+    """Whoever sets the variable types whichever name the docs use."""
+    stub = stub_factory(answer={"thesis": "x"})
+    monkeypatch.setenv("FINAL_LLM_MODELS", "cloudflare:@cf/zai-org/glm-4.7-flash")
+    monkeypatch.setenv("FINAL_LLM_BASE_URL_CLOUDFLARE", stub.url)
+    monkeypatch.setenv("FINAL_LLM_API_KEY_CLOUDFLARE", "cf-key")
+    monkeypatch.setenv(
+        "FINAL_LLM_MODEL_EXTRA",
+        '{"cloudflare:@cf/zai-org/glm-4.7-flash":{"max_tokens":6000,"timeout_s":150}}',
+    )
+
+    entry = [e for e in llm._entries() if e.model == "@cf/zai-org/glm-4.7-flash"][0]
+    assert entry.max_tokens == 6000
+    assert entry.timeout_s == 150
+
+
+def test_the_resolved_chain_can_be_read_out_loud():
+    """The line that would have saved a run: what the config actually resolved to."""
+    import os
+
+    os.environ["FINAL_LLM_MODELS"] = "cloudflare:@cf/zai-org/glm-4.7-flash"
+    os.environ["FINAL_LLM_BASE_URL_CLOUDFLARE"] = "https://example.invalid/v1"
+    os.environ["FINAL_LLM_API_KEY_CLOUDFLARE"] = "k"
+    try:
+        described = llm.describe_chain()
+    finally:
+        for name in ("FINAL_LLM_MODELS", "FINAL_LLM_BASE_URL_CLOUDFLARE",
+                     "FINAL_LLM_API_KEY_CLOUDFLARE"):
+            os.environ.pop(name, None)
+    assert "@cf/zai-org/glm-4.7-flash" in described
+    assert "timeout=150s" in described
+    assert "max_tokens=3500" in described

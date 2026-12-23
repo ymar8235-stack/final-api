@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     booklet_worker_inline: bool = False
     # Wall-clock budget for one chapter job, model calls included. Past this the
     # job fails with a sentence the student can read instead of a spinner.
-    booklet_deadline_seconds: int = 240
+    booklet_deadline_seconds: int = 420
     ingest_engine: str = "auto"
     ingest_dpi: int = 300
     ingest_ocr_lang: str = "ara"

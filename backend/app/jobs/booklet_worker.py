@@ -103,10 +103,24 @@ def _stale_sql() -> str:
     )
 
 
+def deadline_seconds() -> int:
+    """The one place the job's wall clock is decided.
+
+    A write can take 150s, and understand plus a repair plus the render have to
+    fit beside it: 420s is that arithmetic, not a round number. The reaper's
+    grace is derived from it here so the two cannot cross when the deadline moves.
+    """
+    return int(getattr(settings, "booklet_deadline_seconds", 420) or 420)
+
+
+def reap_grace_seconds(deadline: int | None = None) -> int:
+    """How long a `running` row may sit before it is presumed dead."""
+    return (deadline if deadline is not None else deadline_seconds()) + 60
+
+
 def reap_stale(session: Session | None = None, *, grace_seconds: int | None = None) -> int:
     """Put rows a dead worker left behind back in the queue. Returns how many."""
-    deadline = int(getattr(settings, "booklet_deadline_seconds", 240) or 240)
-    grace = grace_seconds if grace_seconds is not None else deadline + 60
+    grace = grace_seconds if grace_seconds is not None else reap_grace_seconds()
     own = session is None
     session = session or _session()
     try:
@@ -413,10 +427,10 @@ def _build(job_id: uuid.UUID) -> None:
         _fail(job_id, NO_MODEL, "llm not configured")
         return
 
-    deadline = int(getattr(settings, "booklet_deadline_seconds", 240) or 240)
+    deadline = deadline_seconds()
     print(f"booklet job {job_id} chapter={plan.chapter_n} provider={llm.provider_label()} "
           f"deadline_before={llm.remaining()} deadline_seconds={deadline} "
-          f"neurons_today={llm.neurons_spent()}", flush=True)
+          f"neurons_today={llm.neurons_spent()} chain={llm.describe_chain()}", flush=True)
 
     _progress(job_id, stage="building", pct=15)
     llm.start_deadline(deadline)

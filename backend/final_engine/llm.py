@@ -101,7 +101,11 @@ MODEL_PROFILES: dict[str, dict] = {
     # "stop", 114 neurons, and no reasoning knob to turn down.
     "@cf/zai-org/glm-4.7-flash": {
         "max_tokens": 3500,
-        "timeout_s": 90,
+        # 33s for three sections is ~30-45 output tokens a second, so a whole
+        # six-page chapter with tables and fifteen questions is 90-150s. 90s was
+        # half a chapter and the wall killed it; 150s is the measured range with
+        # room to finish, chosen rather than inherited.
+        "timeout_s": 150,
         "est_neurons": 400,
         "extra_body": {},
     },
@@ -285,7 +289,10 @@ def _entries() -> list[ModelEntry]:
     for item in raw:
         provider, model = _split(item)
         profile = dict(MODEL_PROFILES.get(model) or {})
-        profile.update(overrides.get(model) or {})
+        # either spelling: whoever sets the variable types whichever name the
+        # documentation calls the model by, and a silent miss costs a timeout and
+        # a token cap
+        profile.update(overrides.get(model) or overrides.get(f"{provider}:{model}") or {})
         out.append(
             ModelEntry(
                 provider=provider,
@@ -446,10 +453,28 @@ _DEADLINE: ContextVar[float | None] = ContextVar("booklet_deadline", default=Non
 _DEADLINE_SECONDS: ContextVar[int] = ContextVar("booklet_deadline_seconds", default=0)
 
 
-def start_deadline(seconds: int = 240) -> None:
+def describe_chain() -> str:
+    """The resolved chain, as one line: the proof that the config took.
+
+    Every question about "did the extra apply" is answered here rather than by
+    inference from a timeout that came back at the wrong number.
+    """
+    try:
+        entries = _entries()
+    except LLMError as exc:
+        return f"misconfigured: {exc}"
+    return " ".join(
+        f"{e.label}(max_tokens={e.max_tokens or 'caller'},timeout={e.timeout_s}s,"
+        f"neurons~{e.est_neurons})"
+        for e in entries
+    )
+
+
+def start_deadline(seconds: int = 480) -> None:
     """Bound the whole chain, not just each request."""
     _DEADLINE.set(time.time() + max(30, int(seconds)))
     _DEADLINE_SECONDS.set(int(seconds))
+    _log(f"chain={describe_chain()} deadline={int(seconds)}s")
 
 
 def clear_deadline() -> None:
@@ -546,7 +571,12 @@ def _call(entry: ModelEntry, system: str, messages: list[dict], *, json_mode: bo
     payload.update(extra_body())
     payload.update(entry.extra_body)
     headers = {"authorization": f"Bearer {entry.key}"} if entry.key else {}
+    started = time.time()
     data = _post(url, payload, headers, timeout)
+    choices = data.get("choices") or [{}]
+    finish = (choices[0] or {}).get("finish_reason")
+    _log(f"model={entry.label} finish_reason={finish} max_tokens={payload['max_tokens']} "
+         f"elapsed_call={time.time() - started:.1f}s socket_timeout={timeout}s")
     spent = _neurons(data) or (entry.est_neurons if entry.provider == "cloudflare" else 0)
     _add_neurons(spent, model=entry.label)
     return _answer_text(data, entry)
@@ -623,6 +653,9 @@ def complete(
                 # drips bytes resets it and a job sits in `writing` forever. The
                 # call runs in a thread we stop waiting for, so the deadline is a
                 # wall and not a hope.
+                _log(f"model={entry.label} attempt={attempt + 1} "
+                     f"profile(max_tokens={entry.max_tokens or 'caller'},"
+                     f"timeout_s={entry.timeout_s}s) per_call={per_call}s sending")
                 pool = ThreadPoolExecutor(max_workers=1)
                 future = pool.submit(
                     _call,
@@ -648,7 +681,12 @@ def complete(
                     _log(f"model={entry.label} attempt={attempt + 1} timeout={per_call}s "
                          f"result=TIMEOUT elapsed={time.time() - started:.1f}s")
                     raise LLMHTTPError(
-                        f"{entry.label} did not answer in {per_call}s", status=0
+                        f"{entry.label} did not answer in {per_call}s",
+                        status=0,
+                        # a minute spent is not the weather: the next model has
+                        # the rest of the budget, and spending it on the same
+                        # slow model is how a chapter runs out of time twice
+                        retry_same=False,
                     ) from exc
                 pool.shutdown(wait=False)
                 if parse is None:
