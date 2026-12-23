@@ -20,8 +20,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng \
       libglib2.0-0 libgomp1 \
-      libpango-1.0-0 libpangoft2-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 \
-      libharfbuzz0b libffi8 fonts-dejavu-core \
+      libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b libharfbuzz-subset0 \
+      libfontconfig1 libfreetype6 libfribidi0 libthai0 libffi8 \
+      libcairo2 libgdk-pixbuf-2.0-0 fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
