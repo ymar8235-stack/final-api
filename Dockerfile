@@ -1,5 +1,7 @@
 # Final API + demo page. One image, because the ingest pipeline needs system
 # packages Render's native Python runtime cannot install.
+#
+# Build context is the repository root; the application lives in backend/.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -18,11 +20,11 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY infra/requirements-api.txt ./infra/requirements-api.txt
-COPY requirements-ingest.txt ./
+COPY backend/infra/requirements-api.txt ./infra/requirements-api.txt
+COPY backend/requirements-ingest.txt ./
 RUN pip install --no-cache-dir -r infra/requirements-api.txt -r requirements-ingest.txt
 
-COPY . .
+COPY backend/ .
 
 # One tessdata directory holding ara.traineddata, wherever the distro put it.
 RUN mkdir -p /app/tessdata \
