@@ -37,6 +37,7 @@ from app.modules.library.schemas import (
     QualityOut,
     SegmentOut,
     UploadResultOut,
+    BookletChapterOut,
 )
 
 router = APIRouter(prefix="/library", tags=["library"])
@@ -356,7 +357,7 @@ def get_booklet(
     return _booklet_out(job)
 
 
-@router.get("/documents/{document_id}/booklet/chapter")
+@router.get("/documents/{document_id}/booklet/chapter", response_model=BookletChapterOut)
 def get_booklet_chapter(
     document_id: uuid.UUID,
     chapter: int | None = Query(None, ge=1),

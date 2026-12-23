@@ -247,3 +247,25 @@ def test_the_job_payload_shows_how_hard_it_tried():
     assert out.attempts == 2
     assert out.max_attempts == 2
     assert out.claimed_at is not None
+
+
+def test_the_chapter_route_has_a_response_model_the_app_can_build_against():
+    """An empty 200 schema means the app was verified against a stub, not the server."""
+    from app.modules.library import router, schemas
+
+    route = next(r for r in router.router.routes if getattr(r, "path", "").endswith("/booklet/chapter"))
+    assert route.response_model is schemas.BookletChapterOut
+
+
+def test_the_payload_validates_against_the_declared_model():
+    from app.modules.library import booklet_service, schemas
+
+    job = Job()
+    job.chapter_n = 1
+    payload = booklet_service.chapter_payload(job, uuid.uuid4())
+    out = schemas.BookletChapterOut.model_validate(payload)
+
+    assert out.document_id == payload["document_id"]
+    assert out.sections[0].page == 1
+    assert isinstance(out.sections[0].page, int)
+    assert out.source.document_id == payload["document_id"]

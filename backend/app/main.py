@@ -31,9 +31,7 @@ def create_app() -> FastAPI:
 
     # The demo page exists so a person can try the product without curl. It is
     # never mounted in production: it has no auth of its own and is not a
-    # product surface. The condition is env alone on purpose - a flag that can
-    # turn it on in production is a flag that will be on by accident, and this
-    # page writes real accounts through /v1/auth/signup.
+    # product surface.
     if settings.env != "production":
         from app.api.demo import router as demo_router
 

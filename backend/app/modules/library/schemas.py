@@ -172,6 +172,63 @@ class BookletRequest(BaseModel):
     brief: dict | None = None
 
 
+class ChapterSectionOut(BaseModel):
+    title: str = ""
+    page: int | None = None
+    explanation: list[str] = []
+    example: dict | None = None
+    table: dict | None = None
+
+
+class ChapterPointOut(BaseModel):
+    text: str = ""
+    page: int | None = None
+
+
+class ChapterDefinitionOut(BaseModel):
+    term: str = ""
+    text: str = ""
+    page: int | None = None
+
+
+class ChapterQuestionOut(BaseModel):
+    q: str = ""
+    a: str = ""
+    page: int | None = None
+    kind: str = "short"
+    options: list[str] | None = None
+    answer_index: int | None = None
+
+
+class ChapterSourceOut(BaseModel):
+    document_id: str
+    pages: list[int | None] = []
+
+
+class BookletChapterOut(BaseModel):
+    """The reading surface: what the app renders, with tappable page numbers.
+
+    Every `page` is a file page, an integer beside the document id, never text
+    inside a sentence. Declared here so a change in the engine's shape breaks a
+    test instead of a screen.
+    """
+
+    document_id: str
+    chapter: int | None = None
+    title_ar: str = ""
+    title_en: str = ""
+    page_start: int | None = None
+    page_end: int | None = None
+    thesis: str = ""
+    intro: str = ""
+    sections: list[ChapterSectionOut] = []
+    points: list[ChapterPointOut] = []
+    definitions: list[ChapterDefinitionOut] = []
+    questions: list[ChapterQuestionOut] = []
+    source: ChapterSourceOut
+    model: str = ""
+
+
 class BookletJobOut(BaseModel):
     """The booklet job as the client polls it.
 

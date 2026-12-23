@@ -93,7 +93,11 @@ class LLMHTTPError(LLMError):
 
     @property
     def retryable(self) -> bool:
-        return self.status == 429 or 500 <= self.status <= 599
+        # 0 is "no answer": a socket timeout or an unreachable provider. That is
+        # the free tier being busy, not a bad prompt, so it moves down the chain
+        # like a 5xx. Treating it as fatal aborted the whole chain on one slow
+        # call, which is what the log showed.
+        return self.status in (0, 429) or 500 <= self.status <= 599
 
 
 def _chain() -> list[str]:
@@ -237,6 +241,19 @@ def remaining() -> float | None:
     return None if deadline is None else deadline - time.time()
 
 
+def _sleep_within_deadline(seconds: float) -> None:
+    """Back off, but never past the budget.
+
+    A retry sleep is invisible in a stage column and it is exactly the kind of
+    wait a deadline checked between calls cannot see. The wait is capped by what
+    is left, and a wait with nothing left is no wait at all.
+    """
+    left = remaining()
+    if left is not None and left <= 1:
+        return
+    time.sleep(seconds if left is None else min(seconds, max(0.0, left - 1)))
+
+
 def _log(line: str) -> None:
     """One line per model call, to stdout, because a hung call leaves no trace.
 
@@ -329,12 +346,12 @@ def complete(
                         provider_status=exc.provider_status,
                     ) from exc
                 if attempt < retries:
-                    time.sleep(2 * (attempt + 1))
+                    _sleep_within_deadline(2 * (attempt + 1))
             except LLMError as exc:
                 last = exc
                 attempts.append(f"{model} {exc}")
                 if attempt < retries:
-                    time.sleep(2 * (attempt + 1))
+                    _sleep_within_deadline(2 * (attempt + 1))
     spent = _DEADLINE_SECONDS.get()
     used = f"{spent}s" if spent else "no deadline"
     raise LLMError(f"every model in the chain failed ({used}): " + "؛ ".join(attempts)) from last

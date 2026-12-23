@@ -223,3 +223,39 @@ def test_two_jobs_do_not_share_the_model_that_answered(monkeypatch, stub_factory
 
     assert seen["a"] == "model-a"
     assert seen["b"] == "model-b"
+
+
+def test_a_timeout_is_retryable_and_moves_to_the_next_model(monkeypatch, stub_factory):
+    """status=0 is the free tier being busy, not a bad prompt.
+
+    The log showed one `status=0` and then no next model, no failure, no
+    traceback: the chain aborted on a slow call. It has to fall through instead.
+    """
+    dead = stub_factory(status=504, body={"error": {"status": "TIMEOUT"}})
+    alive = stub_factory(answer={"thesis": "من التاني"})
+    _configure(monkeypatch, base=dead.url, models="strong,lite")
+
+    original_post = llm._post
+
+    def post(url, payload, headers, timeout):
+        if "strong" in json.dumps(payload):
+            raise llm.LLMHTTPError("no answer in 60s", status=0)
+        return original_post(alive.url + "/chat/completions", payload, headers, timeout)
+
+    monkeypatch.setattr(llm, "_post", post)
+    got, model = llm.complete_json_with_model("اكتب", retries=0)
+    assert got["thesis"] == "من التاني"
+    assert model == "lite"
+
+
+def test_a_backoff_never_outlives_the_budget(monkeypatch):
+    import time as _time
+
+    slept = []
+    monkeypatch.setattr(_time, "sleep", lambda s: slept.append(s))
+    llm.start_deadline(60)
+    try:
+        llm._sleep_within_deadline(600)
+        assert slept and slept[0] <= 60
+    finally:
+        llm.clear_deadline()
