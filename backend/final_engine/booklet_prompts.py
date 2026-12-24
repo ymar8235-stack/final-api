@@ -380,3 +380,25 @@ PARAGRAPH_PROMPT = """الموضوع ده من فصل «{title_ar}» في مذك
 رجّع JSON بالشكل ده بالحرف:
 {{"paragraphs": ["الفقرة"]}}
 """
+
+# A chapter that shipped with «(SC \cap BS)» and «(SC \icup BS)» printed in a
+# student's booklet: the model wrote LaTeX, and «\icup» is not even a command,
+# so it was inventing markup as it wrote. Latin event names (SCS, BS, CS) sat in
+# the middle of Arabic sentences where the book names the events in words, and
+# the grammar broke around them («التقاطع الحدثين»). The rule is stated once and
+# appended to every writer prompt, and the renderer drops any line that still
+# carries markup rather than printing it.
+NO_MARKUP_RULE = (
+    " اكتب أسماء الأحداث والأشكال بكلمات عربية كاملة. ممنوع تكتب حروف لاتينية "
+    "مكان اسم حدث، وممنوع أي رموز أو أوامر أو LaTeX زي \\cap أو \\cup أو $، "
+    "وممنوع أي علامة \\ في النص: نص عربي وأرقام الكتاب بس."
+)
+
+for _name in (
+    "WRITE_SYSTEM",
+    "REPAIR_SYSTEM",
+    "SECTION_FIX_SYSTEM",
+    "ITEM_FIX_SYSTEM",
+    "PARAGRAPH_SYSTEM",
+):
+    globals()[_name] = globals()[_name] + NO_MARKUP_RULE

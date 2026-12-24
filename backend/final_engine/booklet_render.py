@@ -296,16 +296,37 @@ def _range_of(ch: dict) -> tuple:
         for item in (ch.get(key) or [])
         if isinstance(item, dict) and item.get("page")
     ]
-    start = min(pages) if pages else ch.get("page_start", "")
-    # the end is the furthest page the chapter's own content cites: a section list
-    # gives starting pages, and a chapter whose last section opens on 23 can run to
-    # 25 with its worked Excel steps
-    end = max([p for p in pages + cited if isinstance(p, int)] or [0]) or ch.get("page_end", "")
+    # The span the book gives the chapter wins. The pages its sections cite are
+    # what it explains, not what it covers: chapter 3 of the statistics book is
+    # 52-87, and the sections inside it open on 54 because 52-53 are the unit's
+    # opener. Printing the cited range made the cover claim «ص ٥٤ – ٨١» over a
+    # chapter the book calls 52-87, and the contents table beside it already
+    # carries each section's own page, so nothing is lost.
+    start = ch.get("page_start") or (min(pages) if pages else "")
+    end = ch.get("page_end") or (
+        max([p for p in pages + cited if isinstance(p, int)] or [0]) or ""
+    )
     return start, end
 
 
+_MARKUP = re.compile(r"[\\$]")
+
+
+def plain(text) -> str:
+    """Drop any sentence carrying markup, instead of printing it literally.
+
+    A line a student cannot read is worse than a missing line. The writer is told
+    not to emit markup; this is the backstop for the run where it does anyway.
+    """
+    value = "" if text is None else str(text)
+    if not _MARKUP.search(value):
+        return value
+    sentences = re.split(r"(?<=[.!؟:؛])\s+", value)
+    return " ".join(s for s in sentences if not _MARKUP.search(s)).strip()
+
+
 def _esc(text: str) -> str:
-    return html_mod.escape(arabic_digits(text or ""))
+    return html_mod.escape(arabic_digits(plain(text)))
 
 
 def _cover(model) -> str:

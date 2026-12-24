@@ -115,3 +115,30 @@ def test_the_block_document_renders(monkeypatch):
     html = booklet_render_blocks.html(doc)
     assert "الإحصاء" in html
     assert len(html) > 500
+
+
+def test_a_chapter_job_prints_only_the_chapter_it_was_asked_for(monkeypatch):
+    """`existing` carries every finished chapter; a chapter job must not print them.
+
+    A book with chapter 1 already built rendered chapter 1 into the chapter-3
+    booklet, and the block renderer then refused a prose chapter it cannot read:
+    «parts[0].chapters[0] has no topics».
+    """
+    monkeypatch.setattr(booklet_agent.llm, "configured", lambda: True)
+    monkeypatch.setattr(booklet_agent.llm, "provider_label", lambda: "stub")
+    monkeypatch.setattr(
+        booklet_agent.llm, "complete_json", lambda *a, **k: {"paragraphs": [BODY], "questions": []}
+    )
+    prose_chapter_one = {
+        "n": 1,
+        "title_ar": "الوحدة الأولى",
+        "page_start": 6,
+        "page_end": 29,
+        "sections": [{"title": "قسم", "page": 8, "explanation": ["شرح."]}],
+    }
+    model = booklet_agent.build_booklet(
+        _book(), title_ar="الإحصاء", student="طالب", source_pages=148,
+        chapters=[3], existing=[prose_chapter_one], writer="extraction_first",
+    )
+    assert [c["n"] for c in model["chapters"]] == [3]
+    assert model["chapters"][0]["topics"]

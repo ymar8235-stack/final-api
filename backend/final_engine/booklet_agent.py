@@ -939,6 +939,21 @@ def build_booklet(
     # again: it comes back in `existing`, which is what the job row keeps between
     # attempts.
     done = {c.get("n"): c for c in (existing or []) if isinstance(c, dict)}
+    if chapters:
+        # A chapter job prints the chapter that was asked for. `existing` carries
+        # every finished chapter of the document so a whole-book job resumes, and
+        # a chapter job was appending them all: a book with chapter 1 already
+        # built rendered chapter 1 into the chapter-3 booklet, and the block
+        # renderer then refused a prose chapter it has no way to read.
+        wanted_n = {int(n) for n in chapters}
+        done = {n: c for n, c in done.items() if n in wanted_n}
+    # A chapter written by the other writer cannot be printed by this one: the
+    # two produce different shapes (topics and blocks against prose sections),
+    # and each has its own renderer.
+    if writer == "extraction_first":
+        done = {n: c for n, c in done.items() if c.get("topics")}
+    else:
+        done = {n: c for n, c in done.items() if not c.get("topics")}
     chapters, reports, dropped = [], [], []
     for n in sorted(done):
         chapters.append(done[n])
@@ -1233,15 +1248,24 @@ def write_chapter_blocks(
             system=prompts.WRITE_SYSTEM,
             max_tokens=4096,
         )
-        for i, q in enumerate((got.get("questions") or [])[:want], 1):
+        asked = []
+        for q in (got.get("questions") or [])[:want]:
             if not isinstance(q, dict):
                 continue
+            stem = str(q.get("q") or q.get("question") or q.get("stem") or "").strip()
+            if not stem:
+                # a question with no question in it: the block schema refuses an
+                # empty stem, and one empty stem failed a whole chapter at the
+                # render step with «questions[0].stem is empty»
+                continue
+            asked.append((stem, q))
+        for i, (stem, q) in enumerate(asked, 1):
             options = [str(o) for o in (q.get("options") or [])]
             questions.append(
                 blocks_doc.question(
                     i,
                     "mcq" if options else "short",
-                    str(q.get("q") or ""),
+                    stem,
                     options=options,
                     answer=str(q.get("a") or ""),
                 )

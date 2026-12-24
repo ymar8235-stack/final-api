@@ -213,10 +213,22 @@ def drawable(text: str) -> str:
     return _UNDRAWABLE.sub(" ", body)
 
 
+_MARKUP = re.compile(r"[\\$]")
+
+
+def _plain(text) -> str:
+    """Drop a sentence carrying markup rather than printing it literally."""
+    value = "" if text is None else str(text)
+    if not _MARKUP.search(value):
+        return value
+    sentences = re.split(r"(?<=[.!؟:؛])\s+", value)
+    return " ".join(s for s in sentences if not _MARKUP.search(s)).strip()
+
+
 def _esc(text) -> str:
     from html import escape
 
-    return escape(keep_number_order(arabic_digits(drawable(text))))
+    return escape(keep_number_order(arabic_digits(drawable(_plain(text)))))
 
 
 def _doc_head(doc: dict) -> str:
