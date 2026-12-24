@@ -16,3 +16,4 @@ email-validator>=2.1
 jsonschema>=4.21
 pgvector>=0.2
 weasyprint==70.0
+pymupdf==1.28.2         # the direction tests open the rendered PDF; the API image renders it

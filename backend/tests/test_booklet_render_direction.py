@@ -16,10 +16,30 @@ from __future__ import annotations
 
 import pytest
 
-pytest.importorskip("weasyprint")
-fitz = pytest.importorskip("pymupdf")
+# These are the renderer's own dependencies. A module-level importorskip makes the
+# whole file collect ZERO tests in an environment that lacks them — it looks like a
+# file with nothing in it rather than a file that did not run, and the direction and
+# LRM work would ship untested while the suite stayed green. So the tests collect
+# always and skip visibly, and one test fails outright when a dependency is missing,
+# because the pipeline cannot render a page without them.
+try:  # pragma: no cover - the import itself is the assertion
+    from weasyprint import HTML
+    import fitz  # pymupdf
+    _RENDER_DEPS = True
+except Exception:  # noqa: BLE001
+    HTML = None
+    fitz = None
+    _RENDER_DEPS = False
 
-from weasyprint import HTML  # noqa: E402
+pytestmark = pytest.mark.skipif(
+    not _RENDER_DEPS, reason="weasyprint and pymupdf are the renderer's own dependencies"
+)
+
+
+def test_the_renderer_dependencies_are_installed():
+    """The service renders PDFs, so a tree without them cannot produce a booklet."""
+    missing = [name for name, ok in (("weasyprint", HTML is not None), ("pymupdf", fitz is not None)) if not ok]
+    assert not missing, f"the renderer cannot run without {', '.join(missing)}"
 
 DIGITS = "٠١٢٣٤٥٦٧٨٩"
 

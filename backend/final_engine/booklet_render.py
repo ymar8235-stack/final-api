@@ -48,7 +48,7 @@ CSS = """
   size: A4;
   margin: 16mm 15mm 18mm 15mm;
   @bottom-right {
-    content: "أحمد عمار · المحاسبة المالية";
+    content: "FOOTER";
     font-family: "KufiX"; font-size: 7pt; color: #8a93a3; padding-top: 3mm;
   }
   @bottom-left {
@@ -530,6 +530,13 @@ def _map_page(model) -> str:
 
 def html(model, *, gap: float = 0.0) -> str:
     css = CSS.replace("FONTDIR", FONT_DIR)
+    # The footer used to name one particular student and one particular subject,
+    # hardcoded, so every booklet the service rendered carried his name. It now
+    # carries the student the booklet is for and the book it came from.
+    footer = " · ".join(
+        part for part in (str(model.get("student") or "").strip(), str(model.get("title_ar") or "").strip()) if part
+    )
+    css = css.replace("FOOTER", footer.replace('"', ""))
     # The map page is a book-wide summary; a one-chapter booklet has nothing to
     # summarise and must not look like a book that failed to build.
     tail = _map_page(model) if (model.get("scope") or "book") != "chapter" else ""
