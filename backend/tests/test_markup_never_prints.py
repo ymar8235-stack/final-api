@@ -61,4 +61,19 @@ def test_the_cover_chip_prints_the_chapters_span_not_the_cited_pages():
     ]
     out = booklet_render.html(_model(sections))
     assert "٥٢" in out and "٨٧" in out
-    assert "الفصل: <b>ص ٥٢ – ٨٧</b>" in out
+    # the dash carries a left-to-right mark on each side, so the text layer keeps
+    # 52 before 87 instead of swapping them
+    assert "الفصل: <b>ص ٥٢\u200e–\u200e٨٧</b>" in out
+
+
+def test_a_page_range_carries_the_marks_that_keep_its_order():
+    """The text layer reverses «٥٢ – ٨٧» without a left-to-right mark on each side.
+
+    A student searching the PDF for a page range finds nothing, and a copied page
+    reference points at the wrong pages. The block renderer measured this and
+    anchored its ranges; the prose renderer printed every range backwards.
+    """
+    sections = [{"title": "المفاهيم", "page": 54, "explanation": ["شرح."]}]
+    out = booklet_render.html(_model(sections))
+    assert "\u200e" in out
+    assert "٥٢\u200e–\u200e٨٧" in out

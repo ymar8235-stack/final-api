@@ -548,7 +548,43 @@ def build(
     }
 
 
+_SEPARATED_NUMBER = re.compile(
+    r"([0-9\u0660-\u0669]+)\s*[-–]\s*([0-9\u0660-\u0669]+)"
+)
+
+
+def keep_number_order(text: str) -> str:
+    """«١-٢» extracts as «٢-١» unless the hyphen is anchored.
+
+    Arabic-Indic digits are bidi class AN and the hyphen between them is a
+    neutral: in a right-to-left line that neutral takes the paragraph direction
+    and the two numbers swap places in the text layer, so a student searching a
+    booklet for «ص ٥٢ – ٨٧» finds nothing and a copied page reference points at
+    the wrong pages. Isolate characters (U+2066) are dropped by the shaper and a
+    dir="ltr" span does not survive either - both measured on the text layer. A
+    left-to-right mark on each side of the hyphen does survive: the extracted
+    text then reads the first number, then the dash, then the second.
+
+    The block renderer measured this first; it lives here now so the prose
+    renderer cannot ship without it, which is exactly what happened - the block
+    path anchored its ranges and the prose path printed every one of them
+    backwards.
+    """
+    return _SEPARATED_NUMBER.sub(
+        lambda m: f"{m.group(1)}\u200e-\u200e{m.group(2)}", text or ""
+    )
+
+
+def arabic_range(start, end, dash: str = "–") -> str:
+    """A page range that keeps its order on the page and in the text layer."""
+    return f"{arabic_digits(start)}\u200e{dash}\u200e{arabic_digits(end)}"
+
+
 def arabic_digits(text: str) -> str:
-    """Latin digits to Arabic-Indic, everywhere they can appear."""
+    """Latin digits to Arabic-Indic, everywhere they can appear.
+
+    Ranges are anchored on the way through, so no caller can print one backwards
+    by formatting its own two numbers.
+    """
     table = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
-    return str(text).translate(table)
+    return keep_number_order(str(text)).translate(table)

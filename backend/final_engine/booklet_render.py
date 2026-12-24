@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import tempfile
 
-from .booklet import arabic_digits
+from .booklet import arabic_digits, arabic_range
 
 # The fonts ship with the package: an image without Cairo and Amiri renders the
 # booklet in whatever fallback the system has, which for Arabic is usually a
@@ -365,7 +365,7 @@ def _cover(model) -> str:
                 )
         chips = [
             f"إعداد: <b>{_esc(model['student'])}</b>",
-            f"الفصل: <b>ص {arabic_digits(_range_of(ch)[0])} – {arabic_digits(_range_of(ch)[1])}</b>",
+            f"الفصل: <b>ص {arabic_range(*_range_of(ch))}</b>",
             f"الكتاب: <b>{arabic_digits(model['source']['pages'])} صفحة</b>",
             f"أسئلة: <b>{arabic_digits(len(ch.get('questions') or []))}</b>",
         ]
@@ -556,7 +556,7 @@ def _chapter(ch) -> str:
   <div class="ch-head">
     <div class="ch-num">{arabic_digits(ch['n'])}</div>
     <div class="ch-t"><div class="ar">{_esc(ch['title_ar'])}</div>{en_ch}</div>
-    <div class="ch-range">ص {arabic_digits(_range_of(ch)[0])} – {arabic_digits(_range_of(ch)[1])}</div>
+    <div class="ch-range">ص {arabic_range(*_range_of(ch))}</div>
   </div>"""]
 
     if ch.get("intro") and not _cover_has_lead(ch):
@@ -650,7 +650,7 @@ def _map_page(model) -> str:
     rows = "".join(
         f"""<tr><td class="mn"><span>{arabic_digits(ch['n'])}</span></td>
 <td class="mt">{_esc(ch['title_ar'])}</td>
-<td>{arabic_digits(ch['page_start'])} – {arabic_digits(ch['page_end'])}</td>
+<td>{arabic_range(ch['page_start'], ch['page_end'])}</td>
 <td>{arabic_digits(len(ch.get('points') or []))}</td>
 <td>{arabic_digits(len(ch.get('questions') or []))}</td>
 <td>{arabic_digits(len(ch.get('definitions') or []))}</td></tr>"""
