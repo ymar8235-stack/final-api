@@ -642,6 +642,19 @@ def _build(job_id: uuid.UUID) -> None:
     finally:
         llm.clear_deadline()
 
+    # A rebuild was asked to write, so writing nothing is a failure and not a
+    # cheap run. Twice tonight a regenerated booklet came back with the old
+    # chapter, the old questions and zero model calls, and reported success: a
+    # green job that did nothing is worse than a red one, because a red one sends
+    # somebody to look.
+    if plan.rebuild and int(((model.get("verification") or {}).get("chapters")) or 0) == 0:
+        _fail(
+            job_id,
+            "المذكرة اتطلبت من الأول، بس مفيش فصل اتكتب في التشغيل ده. جرّب تاني.",
+            "rebuild wrote no chapter: the model returned nothing new",
+        )
+        return
+
     _progress(job_id, stage="rendering", pct=85)
 
     # to_pdf_balanced picks the engine from configuration and re-renders once if
