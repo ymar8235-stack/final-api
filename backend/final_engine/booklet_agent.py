@@ -838,39 +838,26 @@ def _compact(value, limit: int = 12000) -> str:
     return text[:limit]
 
 
-def build_booklet(
-    segments: list[dict],
-    *,
-    brief: dict | None = None,
-    title_ar: str,
-    student: str,
-    source_pages: int,
-    chapters_en: dict[int, str] | None = None,
-    on_progress: Progress | None = None,
-    on_chapter: Callable[[dict], None] | None = None,
-    existing: list[dict] | None = None,
-    max_repairs: int = 1,
-    chapters: list[int] | None = None,
-    max_chapters: int | None = None,
-    drafts: dict | None = None,
-    on_draft: Callable[[int, dict], None] | None = None,
-) -> dict:
-    """Run the whole chain over an ingested book and return the booklet model."""
-    if not llm.configured():
-        raise llm.LLMNotConfigured(
-            "the booklet writer needs a model: set FINAL_LLM_MODELS and the provider's key"
-        )
-    brief = spec.normalize(brief)
-    pages_text = pages_from_segments(segments)
-    # The book's own contents page beats a regex over headings. `chapter_spans`
-    # only recognises headings shaped «1: title», which a real Egyptian textbook
-    # does not use - it prints «الوحدة الأولى: الارتباط والانحدار» on a contents
-    # page with dot leaders - so on a 148-page book it found nothing and the
-    # whole book became one chapter. The TOC path names every chapter and gives
-    # its printed page, which is the only thing that makes a page range true.
+def resolve_chapter_spans(segments: list[dict], *, title_ar: str = "") -> list[dict]:
+    """The book's chapters, as page ranges, from the best evidence it offers.
+
+    Three sources in order, and the order is the whole point: the book's own
+    contents page first, then a regex over headings, then the whole book as one
+    chapter. `chapter_spans` only recognises headings shaped «1: title», which a
+    real Egyptian textbook does not use - it prints «الوحدة الأولى: الارتباط
+    والانحدار» on a contents page with dot leaders - so on a 148-page book it
+    found nothing and the whole book became one chapter.
+
+    This lives on its own because two callers need the same answer: the writer,
+    which asks for one chapter by number, and the worker, which tells the shelf
+    how many chapters to expect before the first one is written. They disagreed
+    once, and the shelf promised one chapter for a five-unit book.
+    """
     from . import booklet_extract as _toc
 
-    toc_spans = _toc.chapters_from_toc(segments)
+    # the last unit ends where the book ends, and without this the contents-page
+    # reader cannot know that: unit 5 came back as 120-120, a one-page chapter
+    page_count = max((s.get("page") or 0) for s in segments) if segments else None
     spans = [
         {
             "n": chapter["n"],
@@ -878,7 +865,7 @@ def build_booklet(
             "page": chapter["page_start"],
             "page_end": chapter["page_end"],
         }
-        for chapter in toc_spans
+        for chapter in _toc.chapters_from_toc(segments, page_count=page_count)
     ]
     if not spans:
         spans = extract.chapter_spans(segments)
@@ -896,6 +883,45 @@ def build_booklet(
                 "whole_book": True,
             }
         ]
+    return spans
+
+
+def build_booklet(
+    segments: list[dict],
+    *,
+    brief: dict | None = None,
+    title_ar: str,
+    student: str,
+    source_pages: int,
+    chapters_en: dict[int, str] | None = None,
+    on_progress: Progress | None = None,
+    on_chapter: Callable[[dict], None] | None = None,
+    existing: list[dict] | None = None,
+    max_repairs: int = 1,
+    chapters: list[int] | None = None,
+    max_chapters: int | None = None,
+    drafts: dict | None = None,
+    on_draft: Callable[[int, dict], None] | None = None,
+    writer: str = "model_first",
+    page_budget: int | None = None,
+) -> dict:
+    """Run the whole chain over an ingested book and return the booklet model.
+
+    `writer` chooses how a chapter is made, and both writers ship because the
+    answer is empirical. `model_first` is the chain this product ran on: a model
+    writes the chapter, the verifier repairs and drops what it cannot stand
+    behind. `extraction_first` lifts the book's own tables, definitions and
+    lists with rules and asks a model for a paragraph only where the book leaves
+    a topic unexplained - closer to «المحتوى من الكتاب بس», and far cheaper, but
+    it only wins if a student learns as much from the page it prints.
+    """
+    if not llm.configured():
+        raise llm.LLMNotConfigured(
+            "the booklet writer needs a model: set FINAL_LLM_MODELS and the provider's key"
+        )
+    brief = spec.normalize(brief)
+    pages_text = pages_from_segments(segments)
+    spans = resolve_chapter_spans(segments, title_ar=title_ar)
     if chapters:
         # Chapter on demand is the default shape: a student asks for the chapter
         # he is studying, which is two or three requests and fits any quota.
@@ -926,22 +952,32 @@ def build_booklet(
         if not text.strip():
             dropped.append({"n": span["n"], "reason": "no readable text"})
             continue
-        chapter, report = write_chapter(
-            n=span["n"],
-            title_ar=span["title_ar"],
-            page_start=span["page"],
-            page_end=span["page_end"],
-            text=text,
-            brief=brief,
-            book_title=title_ar,
-            chapters_en=chapters_en,
-            book_pages=pages_text,
-            max_repairs=max_repairs,
-            # a chapter that died at section five resumes at section five
-            draft=(drafts or {}).get(str(span["n"])),
-            on_draft=(lambda d, _n=span["n"]: on_draft(_n, d)) if on_draft else None,
-            on_progress=on_progress,
-        )
+        if writer == "extraction_first":
+            chapter, report = _chapter_extraction_first(
+                span=span,
+                pages_text=pages_text,
+                segments=segments,
+                brief=brief,
+                page_budget=page_budget,
+                on_progress=on_progress,
+            )
+        else:
+            chapter, report = write_chapter(
+                n=span["n"],
+                title_ar=span["title_ar"],
+                page_start=span["page"],
+                page_end=span["page_end"],
+                text=text,
+                brief=brief,
+                book_title=title_ar,
+                chapters_en=chapters_en,
+                book_pages=pages_text,
+                max_repairs=max_repairs,
+                # a chapter that died at section five resumes at section five
+                draft=(drafts or {}).get(str(span["n"])),
+                on_draft=(lambda d, _n=span["n"]: on_draft(_n, d)) if on_draft else None,
+                on_progress=on_progress,
+            )
         reports.append(report)
         if chapter is None:
             dropped.append({"n": span["n"], "reason": "failed verification", "failures": report["failures"][:5]})
@@ -958,6 +994,10 @@ def build_booklet(
         raise NothingToShip(dropped)
     model = {
         "scope": "chapter" if len(spans) == 1 else "book",
+        # the worker renders differently for each writer, and a booklet has to
+        # say which one made it: two runs of the same chapter are compared on
+        # this field
+        "writer": writer,
         "title_ar": title_ar,
         "title_en": "",
         "student": student,
@@ -998,6 +1038,62 @@ def build_booklet(
 # ---------------------------------------------------------------------------
 # The extraction-first chapter: blocks from the book, a model only where it earns
 # its place
+
+
+def _chapter_extraction_first(
+    *,
+    span: dict,
+    pages_text: dict[int, str],
+    segments: list[dict],
+    brief: dict,
+    page_budget: int | None,
+    on_progress: Progress | None = None,
+) -> tuple[dict | None, dict]:
+    """One chapter built mostly from the book, and the report that says so.
+
+    The prose verifier reads `sections`, which a block chapter does not have, so
+    running it here would report a clean chapter it never read. The report says
+    `verified: False` instead, and the guard this path does have is named: the
+    vocabulary lint inside `write_chapter_blocks` refuses a paragraph carrying a
+    word the book does not contain, and a question citing a page outside the
+    chapter is dropped before it is printed.
+    """
+    calls: list[dict] = []
+    built = write_chapter_blocks(
+        n=span["n"],
+        title_ar=span["title_ar"],
+        pages_text=pages_text,
+        page_start=span["page"],
+        page_end=span["page_end"],
+        segments=segments,
+        brief=brief,
+        model_calls=calls,
+        reuse_book_prose=bool(brief.get("reuse_book_prose")),
+        page_budget=page_budget,
+    )
+    chapter = built["chapter"]
+    printed = sum(
+        len(b.get("paragraphs") or []) + len(b.get("items") or []) + len(b.get("rows") or [])
+        for topic in chapter.get("topics") or []
+        for b in topic.get("blocks") or []
+    )
+    report = {
+        "ok": printed > 0,
+        "chapter": span["n"],
+        "writer": "extraction_first",
+        "verified": False,
+        "failures": [],
+        "blocking": [],
+        "warnings": [],
+        "drops": built["drops"],
+        "calls": built["call_count"],
+        "topics": built["topics"],
+        "extracted_topics": built["extracted_topics"],
+        "printed_items": printed,
+    }
+    if on_progress:
+        on_progress("writing", 90)
+    return (chapter if printed else None), report
 
 
 def write_chapter_blocks(

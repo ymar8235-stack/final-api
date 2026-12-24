@@ -291,18 +291,57 @@ def _detail_json(payload: dict, limit: int = 8000) -> str:
     return text
 
 
-def _fail(job_id: uuid.UUID, message: str, detail: str | None = None) -> None:
+def record_plan(
+    job_id: uuid.UUID,
+    *,
+    chapters_planned: int | None = None,
+    page_budget: int | None = None,
+) -> None:
+    """Write the plan on the job row before the first chapter is charged.
+
+    The shelf reads these two numbers while the booklet is still being written:
+    «٩ فصول، ٤ صفحات للفصل» is the promise the student saw when he asked. They
+    are written once, by the worker that owns the row, and the caller's session
+    never touches them.
+
+    This function was called and never defined: the whole-book path raised
+    `NameError: record_plan` at the first chapter's planning step, and only a
+    test that reads the row caught it, because a chapter job never reaches this
+    branch.
+    """
+    with _session() as session:
+        session.execute(
+            text(
+                "UPDATE booklet_jobs SET chapters_planned = :planned, "
+                "page_budget = :budget, updated_at = now() WHERE id = :id"
+            ),
+            {"planned": chapters_planned, "budget": page_budget, "id": job_id},
+        )
+        session.commit()
+
+
+def _fail(
+    job_id: uuid.UUID,
+    message: str,
+    detail: str | None = None,
+    *,
+    code: str | None = None,
+) -> None:
     """Mark the job failed, and say so on stdout first.
 
     The printed line is not decoration: two stalls tonight printed nothing, and
     the missing line was the whole cost of finding them.
+
+    `code` is the reason in a closed set the app can act on - no readable text,
+    blocked, quota spent, model unusable - so a retry can decide from the row
+    whether it is worth trying again, instead of parsing a sentence.
     """
     print(f"booklet job {job_id} FAILED: {message} | {(detail or '')[-500:]}", flush=True)
     with _session() as session:
         session.execute(
             text(
                 "UPDATE booklet_jobs SET status = 'failed', stage = 'failed', "
-                "error = :msg, updated_at = now(), "
+                "error = :msg, code = :code, updated_at = now(), "
                 # merged, not replaced: chapters already written stay in the row
                 # so a retry does not pay for them again
                 "result = COALESCE(result, '{}'::jsonb) || CAST(:result AS jsonb) "
@@ -310,6 +349,7 @@ def _fail(job_id: uuid.UUID, message: str, detail: str | None = None) -> None:
             ),
             {
                 "msg": message,
+                "code": code,
                 "result": json.dumps(
                     {
                         "error_detail": _tail(detail),
@@ -422,6 +462,8 @@ class _Plan:
     finished: list[dict] = field(default_factory=list)
     already: list[dict] = field(default_factory=list)
     drafts: dict = field(default_factory=dict)
+    writer: str = "model_first"
+    page_budget: int | None = None
     problem: tuple[str, str] | None = None
 
 
@@ -462,6 +504,8 @@ def _load(job_id: uuid.UUID) -> _Plan | None:
             int(k): v for k, v in (params.get("chapters_en") or {}).items() if str(k).isdigit()
         }
         plan.brief = booklet_spec.normalize(params.get("brief") or {})
+        plan.writer = str(params.get("writer") or "model_first")
+        plan.page_budget = job.page_budget
         # Chapters already written are kept in result.chapters, so a quota wall,
         # a crash or a redeploy resumes the booklet instead of paying for the
         # same chapters twice. Chapters that exist as their own rows count too:
@@ -528,7 +572,7 @@ def _build(job_id: uuid.UUID) -> None:
         # pages — once, before the first chapter is charged. The shelf reads these
         # while the booklet is still being written, and the budget is what the
         # writer fills toward. Both come from the engine's own plan.
-        spans = booklet_agent.extract.chapter_spans(plan.segments)
+        spans = booklet_agent.resolve_chapter_spans(plan.segments, title_ar=plan.title)
         chapters = max(1, len(spans))
         pages_total = int(plan.brief.get("pages") or 0)
         record_plan(
@@ -558,6 +602,8 @@ def _build(job_id: uuid.UUID) -> None:
             drafts=plan.drafts,
             on_draft=lambda n, draft: _keep_draft(job_id, n, draft),
             on_progress=lambda stage, pct: _progress(job_id, stage=stage, pct=pct),
+            writer=plan.writer,
+            page_budget=plan.page_budget,
         )
     except booklet_agent.NoSuchChapter as exc:
         # The book has chapters and not this one. The student gets the list.
@@ -602,7 +648,26 @@ def _build(job_id: uuid.UUID) -> None:
             printable = model
             if plan.chapter_n is not None:
                 printable = {**model, "scope": "chapter"}
-            rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
+            if printable.get("writer") == "extraction_first":
+                # The block writer produces topics and typed blocks, not prose
+                # sections, so it renders through its own document builder. Two
+                # renderers for two writers is the point of the flag: a booklet
+                # says which one made it, and a comparison run has to print what
+                # that writer actually produced.
+                from final_engine import booklet_blocks, booklet_render_blocks
+
+                rendered = booklet_render_blocks.to_pdf(
+                    booklet_blocks.document(
+                        title_ar=plan.title,
+                        eyebrow="مذكرة مراجعة",
+                        subtitle=plan.student or "",
+                        parts=[booklet_blocks.part("الفصول", printable.get("chapters") or [])],
+                        footer_title=plan.title,
+                    ),
+                    pdf_path,
+                )
+            else:
+                rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
             data = open(pdf_path, "rb").read()
     except RuntimeError as exc:
         if "no Chrome" in str(exc) or "weasyprint is not installed" in str(exc):

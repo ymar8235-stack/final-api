@@ -228,6 +228,12 @@ class BookletRequest(BaseModel):
     # What the student wants: pages, depth, examples, question count, topics to
     # emphasise. Normalised by final_engine.booklet_spec before it is stored.
     brief: dict | None = None
+    # Which writer makes the chapter: `model_first` (a model writes it, the
+    # verifier repairs and drops) or `extraction_first` (the book's own tables,
+    # definitions and lists lifted by rules, a model asked only where the book
+    # leaves a topic unexplained). Omitted means model_first, so a client that
+    # sends nothing keeps the path it already shipped.
+    writer: str | None = None
 
 
 class ChapterSectionOut(BaseModel):

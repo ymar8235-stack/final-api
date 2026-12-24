@@ -375,6 +375,7 @@ def create_booklet(
             chapter=(body.chapter if body else None),
             chapters_en=(body.chapters_en if body else None),
             brief=(body.brief if body else None),
+            writer=(body.writer if body else None),
         )
     except (Conflict, Unavailable):
         raise
