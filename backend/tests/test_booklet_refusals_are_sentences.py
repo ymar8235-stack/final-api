@@ -56,3 +56,40 @@ def test_asking_for_a_booklet_while_the_book_is_being_read_is_a_sentence(client)
     assert res.headers.get("content-type", "").startswith("application/json"), res.text
     body = res.json()
     assert body.get("error", {}).get("message"), body
+
+
+def test_regenerate_drops_the_chapter_the_last_attempt_checkpointed(client, db):
+    """A regenerate that keeps the old chapter is a regenerate that does nothing."""
+    from sqlalchemy import text as sql_text
+
+    from app.modules.library import booklet_service
+
+    headers = _student(client, email="regen@example.com")
+    res = client.post(
+        "/v1/library/documents",
+        files={"file": ("كتاب.pdf", FIXTURE.read_bytes() + b"\n% regen", "application/pdf")},
+        data={"kind": "textbook", "title": "كتاب"},
+        headers=headers,
+    )
+    assert res.status_code == 202, res.text
+    document_id = res.json()["document_id"]
+    profile_id = db.execute(
+        sql_text("SELECT student_profile_id FROM documents WHERE id = :d"), {"d": document_id}
+    ).scalar_one()
+    job_id = db.execute(
+        sql_text(
+            "INSERT INTO booklet_jobs (document_id, chapter_n, student_profile_id, status,"
+            " stage, progress_pct, result) VALUES (:d, NULL, :p, 'done', 'done', 100,"
+            " '{\"chapters\": [{\"n\": 1}], \"drafts\": {\"1\": {}}}'::jsonb) RETURNING id"
+        ),
+        {"d": document_id, "p": profile_id},
+    ).scalar_one()
+    db.commit()
+
+    booklet_service._clear_result_privileged(job_id)
+
+    result, pages = db.execute(
+        sql_text("SELECT result, pages FROM booklet_jobs WHERE id = :i"), {"i": job_id}
+    ).one()
+    assert result in ({}, None), result
+    assert pages is None

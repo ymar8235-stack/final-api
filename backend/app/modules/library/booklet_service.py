@@ -137,9 +137,37 @@ def request(
     # session and the caller's session only reads the result back.
     if params:
         _set_params_privileged(job.id, params)
+    if regenerate:
+        # `regenerate` has to mean rebuild. The row keeps every chapter it has
+        # written in `result`, so a requeued job found its own previous chapter,
+        # skipped the writer, and returned the old booklet with the old questions
+        # - a regenerate that regenerated nothing. The checkpoint exists so a
+        # crash or a quota wall resumes; asking again is not resuming.
+        _clear_result_privileged(job.id)
     _requeue_privileged(job.id)
     db.refresh(job)
     return job, True
+
+
+def _clear_result_privileged(job_id: uuid.UUID) -> None:
+    """Drop the chapters and drafts a previous attempt checkpointed."""
+    from sqlalchemy import text as sql_text
+
+    from app.core.db import _session_factory
+
+    session = _session_factory()()
+    try:
+        session.execute(
+            sql_text(
+                "UPDATE booklet_jobs SET result = '{}'::jsonb, pages = NULL, "
+                "pdf_sha256 = NULL, pdf_storage_key = NULL, pdf_byte_size = NULL, "
+                "updated_at = now() WHERE id = :id"
+            ),
+            {"id": job_id},
+        )
+        session.commit()
+    finally:
+        session.close()
 
 
 def _set_params_privileged(job_id: uuid.UUID, params: dict) -> None:
