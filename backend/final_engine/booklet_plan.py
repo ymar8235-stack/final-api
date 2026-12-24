@@ -68,8 +68,8 @@ def build_plan(
             page_start=page_start,
             page_end=page_end,
             brief=spec.brief_text(brief),
-            chapter_pages=_chapter_pages(brief),
-            spine=_spine_text(spine),
+            chapter_pages=chapter_pages(brief),
+            spine=spine_text(spine),
             understanding=_compact(understanding),
             question_topics="، ".join(question_topics or []) or "لا شيء بعد",
         ),
@@ -128,7 +128,7 @@ def fallback_plan(
                 "misconception": "",
             }
         ]
-    target = _chapter_pages(brief)
+    target = chapter_pages(brief)
     plan = {
         "n": n,
         "title_ar": title_ar,
@@ -144,6 +144,45 @@ def fallback_plan(
     return normalize(plan, n=n, title_ar=title_ar, page_start=page_start, page_end=page_end)
 
 
+def plan_from_understanding(
+    understanding: dict,
+    *,
+    n: int,
+    title_ar: str,
+    page_start: int,
+    page_end: int,
+    brief: dict,
+) -> dict:
+    """The plan the reading call already wrote, or the one built from it.
+
+    The planner used to be a second model call whose only input was the first
+    call's own summary: it re-read the chapter second hand, at the price of a
+    request per chapter, to decide something the reader already knew. The reader
+    now returns `plan` in the same object, so this takes that plan when it holds
+    up and otherwise builds the fallback - never a third call. `source` says which
+    of the two a chapter got, because they are not the same quality and a
+    question about the teaching order should be answerable from the chapter.
+    """
+    raw = understanding.get("plan") if isinstance(understanding, dict) else None
+    if isinstance(raw, dict) and raw.get("topics"):
+        try:
+            plan = normalize(dict(raw), n=n, title_ar=title_ar,
+                             page_start=page_start, page_end=page_end)
+            found = problems(plan, page_start=page_start, page_end=page_end, brief=brief)
+        except PlanError:
+            found = ["the plan in the reading did not parse"]
+        if not found:
+            # `normalize` calls any plan it is given "model"; the useful question
+            # is whether this chapter got the plan its reading wrote or the
+            # fallback, so the source says which.
+            plan["source"] = "understand"
+            return plan
+    return fallback_plan(
+        n=n, title_ar=title_ar, page_start=page_start, page_end=page_end,
+        understanding=understanding if isinstance(understanding, dict) else {}, brief=brief,
+    )
+
+
 def _compact(payload: dict, limit: int = 12000) -> str:
     import json
 
@@ -151,13 +190,13 @@ def _compact(payload: dict, limit: int = 12000) -> str:
     return text[:limit]
 
 
-def _spine_text(spine: list[dict] | None) -> str:
+def spine_text(spine: list[dict] | None) -> str:
     if not spine:
         return "لا يوجد"
     return "، ".join(f"فصل {c['n']}: {c['title_ar']} (ص {c['page_start']}-{c['page_end']})" for c in spine[:24])
 
 
-def _chapter_pages(brief: dict) -> int:
+def chapter_pages(brief: dict) -> int:
     total = int(brief.get("pages") or 0)
     chapters = max(1, int(brief.get("chapters") or 12))
     if not total:
@@ -292,7 +331,7 @@ def problems(plan: dict, *, page_start: int, page_end: int, brief: dict) -> list
         unknown = [p for p in topic.get("prereq") or [] if p not in ids]
         if unknown:
             found.append(f"{topic['id']}: prereq {unknown} not in plan")
-    target = _chapter_pages(brief)
+    target = chapter_pages(brief)
     budget = plan.get("page_budget") or {}
     if budget:
         total = sum(budget.values())

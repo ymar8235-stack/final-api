@@ -96,7 +96,7 @@ def test_a_year_in_the_planner_prose_does_not_drop_the_chapter(monkeypatch):
                             "points": [{"text": "السعر بيحدد الكمية", "page": 4}],
                             "definitions": [{"term": "العرض", "text": "الكمية المعروضة", "page": 4}]}),
         ("اكتب أسئلة فصل", {"questions": [{"q": "إيه العرض؟", "a": "كمية معروضة.", "page": 4}]}),
-        ("القسم ده من مذكرة الطالب", {"explanation": ["العرض كمية. السعر يحددها."]}),
+        ("من مذكرة الطالب اتكتب", {"sections": [{"index": 0, "explanation": ["العرض كمية. السعر يحددها."]}]}),
     ]
     monkeypatch.setattr(agent.llm, "complete_json", _model(replies))
 
@@ -184,7 +184,9 @@ def test_a_readability_repair_does_not_erase_the_duplicates_it_removed(monkeypat
     )
     monkeypatch.setattr(
         agent.llm, "complete_json",
-        _model([("القسم ده من مذكرة الطالب", {"explanation": ["العرض كمية. السعر يحددها."]})]),
+        _model([("من مذكرة الطالب اتكتب", {"sections": [
+            {"index": 0, "explanation": ["العرض كمية. السعر يحددها."]},
+        ]})]),
     )
     _chapter_after, report = agent._repair_readability(
         chapter, prior, pages_map=PAGES, source_pages=6,
@@ -208,7 +210,7 @@ def test_a_whole_chapter_repair_keeps_what_the_chapter_already_knew(monkeypatch)
         ("اكتب مقدمة فصل", {"intro": "الفصل ده بيشرح العرض. وليه مهم للطالب.",
                             "points": [], "definitions": []}),
         ("اكتب أسئلة فصل", {"questions": []}),
-        ("القسم ده من مذكرة الطالب", {"explanation": ["العرض كمية. السعر يحددها."]}),
+        ("من مذكرة الطالب اتكتب", {"sections": [{"index": 0, "explanation": ["العرض كمية. السعر يحددها."]}]}),
         # the repair answers with content only, and no page span at all
         ("فيه حاجات المراجع رفضها", {
             "intro": "الفصل ده بيشرح العرض. وليه مهم للطالب.",

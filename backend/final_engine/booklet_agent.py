@@ -276,23 +276,23 @@ def write_chapter(
                 page_end=we,
                 page_mark=prompts.PAGE_MARK.format(page="12"),
                 brief=spec.brief_text(brief),
+                chapter_pages=planner.chapter_pages(brief),
+                spine=planner.spine_text(spine),
                 chapter_text=window_text,
             ),
             system=prompts.UNDERSTAND_SYSTEM,
-            max_tokens=2000,
+            max_tokens=3000,
         ))
     understanding = readings[0] if len(readings) == 1 else merge_understandings(readings, title_ar=title_ar)
     if plan is None:
-        try:
-            plan = planner.build_plan(
-                n=n, title_ar=title_ar, page_start=page_start, page_end=page_end,
-                understanding=understanding, brief=brief, spine=spine,
-            )
-        except Exception:  # a planner that fails must not cost the chapter
-            plan = planner.fallback_plan(
-                n=n, title_ar=title_ar, page_start=page_start, page_end=page_end,
-                understanding=understanding, brief=brief,
-            )
+        # The reading call plans the chapter it just read: it is the only call that
+        # has the chapter, and a separate planner re-read its own summary for a
+        # request per chapter. A windowed chapter has several readings and no
+        # single plan, so it falls back to the plan the merged reading supports.
+        plan = planner.plan_from_understanding(
+            understanding, n=n, title_ar=title_ar,
+            page_start=page_start, page_end=page_end, brief=brief,
+        )
     plan = planner.fix_budget(plan, max(2, round(brief.get("pages", 0) / max(1, brief.get("chapters", 12))) or 6))
     skeleton = planner.writer_view(plan)
     topics = [t for t in (plan.get("topics") or []) if isinstance(t, dict)]
@@ -494,6 +494,15 @@ def write_chapter(
         report["duplicates_removed"] = len(duplicates)
     repairs = 0
     while not report["ok"] and repairs < max_repairs:
+        if _only_item_level(report):
+            # The whole-chapter rewrite is the most expensive call in the pipeline
+            # and the one that never landed on these models: the profile caps
+            # output at about 4,000 tokens, a chapter with tables and questions
+            # does not fit, and the truncation dropped the chapter after a call
+            # that could not have worked. Item failures have a repair that costs a
+            # few hundred tokens, so they go straight there.
+            report["whole_chapter_repair"] = "skipped: item-level failures"
+            break
         repairs += 1
         before_repair = copy.deepcopy(chapter)
         try:
@@ -532,7 +541,6 @@ def write_chapter(
             chapter,
             report,
             title_ar=title_ar,
-            text=text,
             pages_map=pages_map,
             source_pages=page_end,
             brief=brief,
@@ -572,21 +580,37 @@ MAX_READABILITY_FIXES = 4
 ITEM_LISTS = ("questions", "points", "definitions")
 
 
+# A blocking failure on a single question, point or definition. Those are the
+# failures a targeted repair can fix, and the ones the whole-chapter rewrite must
+# not be paid for.
+ITEM_LEVEL = re.compile(r"^(questions|points|definitions)\[\d+\]")
+
+
+def _only_item_level(report: dict) -> bool:
+    """Whether every blocking failure is an item, not a claim in the prose."""
+    blocking = [f for f in (report.get("blocking") or []) if isinstance(f, dict)]
+    return bool(blocking) and all(
+        ITEM_LEVEL.match(str(f.get("where") or "")) for f in blocking
+    )
+
+
 def _repair_blocking_items(
     chapter: dict,
     report: dict,
     *,
     title_ar: str,
-    text: str,
     pages_map: dict[int, str],
     source_pages: int,
     brief: dict,
 ) -> tuple[dict, dict]:
     """Repair only the questions, points and definitions the verifier refused.
 
-    One call per list, carrying the failing items with the reason each one failed
-    and the chapter's own text, so the model corrects a figure or a page against
-    the book instead of rewriting a chapter it cannot fit in its output budget.
+    One call, carrying every failing item with the reason it failed and no chapter
+    text. The chapter used to be re-sent with each list, which was three calls
+    that each paid for the same twenty-four thousand characters to fix a figure -
+    and the failing item already carries its page, while the verifier's reason
+    names what the book says there. A repair that needs the whole chapter to fix
+    three questions is a repair that is really a rewrite.
     """
     prior = report
     blocking = report.get("blocking") or []
@@ -599,14 +623,15 @@ def _repair_blocking_items(
         return chapter, report
 
     before = copy.deepcopy(chapter)
+    payload = []
     for name, indices in groups.items():
         items = chapter.get(name) or []
-        payload = []
         for index in sorted(indices):
             if index >= len(items) or not isinstance(items[index], dict):
                 continue
             payload.append(
                 {
+                    "list": name,
                     "index": index,
                     "item": items[index],
                     "failures": [
@@ -616,31 +641,37 @@ def _repair_blocking_items(
                     ],
                 }
             )
-        if not payload:
+    if not payload:
+        return chapter, report
+    try:
+        got = llm.complete_json(
+            prompts.ITEM_FIX_PROMPT.format(
+                title_ar=title_ar,
+                items=_compact(payload, limit=8000),
+            ),
+            system=prompts.ITEM_FIX_SYSTEM,
+            max_tokens=3000,
+        )
+    except (llm.LLMError, llm.LLMNotConfigured):
+        return chapter, report
+    # An answer that names no list is read as the only list that was sent: one
+    # group is the common case, and the model has no reason to repeat it.
+    only = next(iter(groups)) if len(groups) == 1 else ""
+    for entry in got.get("items") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("list") or entry.get("name") or entry.get("which") or only)
+        if name not in ITEM_LISTS:
             continue
         try:
-            got = llm.complete_json(
-                prompts.ITEM_FIX_PROMPT.format(
-                    title_ar=title_ar,
-                    items=_compact(payload, limit=6000),
-                    chapter_text=text,
-                ),
-                system=prompts.ITEM_FIX_SYSTEM,
-                max_tokens=2000,
-            )
-        except (llm.LLMError, llm.LLMNotConfigured):
-            return chapter, report
-        for entry in got.get("items") or []:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                index = int(entry.get("index"))
-            except (TypeError, ValueError):
-                continue
-            item = entry.get("item")
-            if 0 <= index < len(items) and isinstance(item, dict) and item:
-                items[index] = item
-        chapter[name] = items
+            index = int(entry.get("index"))
+        except (TypeError, ValueError):
+            continue
+        items = chapter.get(name) or []
+        item = entry.get("item")
+        if 0 <= index < len(items) and isinstance(item, dict) and item:
+            items[index] = item
+            chapter[name] = items
 
     report = _carry(prior, _verify(chapter, pages_map=pages_map, source_pages=source_pages, brief=brief))
     # Same rule as the readability rewrite: a repair must never make the chapter
@@ -669,12 +700,17 @@ def _repair_readability(
     brief: dict,
     title_ar: str,
 ) -> tuple[dict, dict]:
-    """Rewrite the sections the readability rule flagged, and re-verify.
+    """Rewrite the sections the readability rule flagged, in one call.
 
-    Section by section, not chapter-wide: the failure is a paragraph's sentence
-    length, and sending the whole chapter back for it is ten times the tokens for
-    a worse result. The section keeps its page, its example and its table; only
-    `explanation` is replaced.
+    Section by section was the shape this started with, and it cost one call per
+    flagged section - up to four - to fix sentence length in each. The sections
+    are the same failure and the same instruction, so they go in one request: the
+    section keeps its page, its example and its table, and only `explanation` is
+    replaced.
+
+    The rewrite is still not allowed to cost the chapter. If the new prose
+    introduced a claim the book does not carry, the repair is thrown away and the
+    chapter ships as it was written, with its long sentence.
     """
     prior = report
     sections = chapter.get("sections") or []
@@ -685,34 +721,47 @@ def _repair_readability(
         for f in (report.get("warnings") or [])
         if f.get("code") == "readability"
     }
+    targets = [
+        (index, section, warned[f"sections[{index}]"])
+        for index, section in enumerate(sections)
+        if f"sections[{index}]" in warned and isinstance(section, dict)
+    ][:MAX_READABILITY_FIXES]
+    if not targets:
+        return chapter, report
+    payload = [
+        {
+            "index": index,
+            "title": section.get("title") or title_ar,
+            "page": section.get("page"),
+            "explanation": section.get("explanation") or [],
+            "failures": [f"{failure.get('detail')} → {failure.get('fix')}"],
+        }
+        for index, section, failure in targets
+    ]
+    try:
+        got = llm.complete_json(
+            prompts.SECTION_FIX_PROMPT.format(
+                items=_compact(payload, limit=10000),
+                limit=verify.MAX_MEAN_SENTENCE,
+            ),
+            system=prompts.SECTION_FIX_SYSTEM,
+            max_tokens=4000,
+        )
+    except (llm.LLMError, llm.LLMNotConfigured):
+        return chapter, report
+    by_index = {index: section for index, section, _f in targets}
     fixed = 0
-    for index, section in enumerate(sections):
-        if fixed >= MAX_READABILITY_FIXES:
-            break
-        where = f"sections[{index}]"
-        if where not in warned or not isinstance(section, dict):
+    for entry in got.get("sections") or []:
+        if not isinstance(entry, dict):
             continue
-        failure = warned[where]
         try:
-            got = llm.complete_json(
-                prompts.SECTION_FIX_PROMPT.format(
-                    section_json=_compact(
-                        {
-                            "title": section.get("title") or title_ar,
-                            "page": section.get("page"),
-                            "explanation": section.get("explanation") or [],
-                        },
-                        limit=8000,
-                    ),
-                    failures=f"- {failure.get('detail')} → {failure.get('fix')}",
-                    limit=verify.MAX_MEAN_SENTENCE,
-                ),
-                system=prompts.SECTION_FIX_SYSTEM,
-                max_tokens=3000,
-            )
-        except (llm.LLMError, llm.LLMNotConfigured):
-            break
-        explanation = [str(p).strip() for p in (got.get("explanation") or []) if str(p).strip()]
+            index = int(entry.get("index"))
+        except (TypeError, ValueError):
+            continue
+        section = by_index.get(index)
+        if section is None:
+            continue
+        explanation = [str(p).strip() for p in (entry.get("explanation") or []) if str(p).strip()]
         if not explanation:
             # an empty rewrite is worse than a long sentence: keep what shipped
             continue
@@ -720,11 +769,6 @@ def _repair_readability(
         fixed += 1
     chapter["sections"] = sections
     report = _carry(prior, _verify(chapter, pages_map=pages_map, source_pages=source_pages, brief=brief))
-    # A rewrite must never cost the chapter. If the new prose introduced a claim
-    # the book does not carry — a number that changed, a page that moved — the
-    # repair is thrown away and the chapter ships as it was written, with its long
-    # sentence. Trading a style defect for a dropped chapter is exactly the bug
-    # this whole path exists to fix.
     new_blocking = {
         (f.get("code"), f.get("where"))
         for f in (report.get("blocking") or [])
@@ -886,20 +930,11 @@ def resolve_chapter_spans(segments: list[dict], *, title_ar: str = "") -> list[d
     return spans
 
 
-
-
-
-
-
-
-
-
 def question_problem(
     stem: str,
     page,
     page_start: int | None,
     page_end: int | None,
-    words: set[str] | None = None,
 ) -> str | None:
     """Why this question must not be printed, or None when it may be.
 
@@ -926,12 +961,6 @@ def question_problem(
     if not tail.endswith(("؟", "?", ":", "\u061f")):
         return "stem does not end in a question"
     return None
-
-
-
-
-
-
 
 
 def book_questions(

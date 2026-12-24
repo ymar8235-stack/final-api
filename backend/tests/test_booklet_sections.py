@@ -40,10 +40,14 @@ def _plan() -> dict:
 
 def _fake(monkeypatch, *, on_section):
     def fake(prompt, **kwargs):
-        if "خطّط فصل" in prompt:
-            return _plan()
         if "اقرا الفصل كله" in prompt:
-            return {"title_ar": "فصل", "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 1}]}
+            # the reading call plans the chapter it just read: there is no second
+            # planning request any more
+            return {
+                "title_ar": "فصل",
+                "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 1}],
+                "plan": _plan(),
+            }
         if "اكتب قسم واحد" in prompt:
             return on_section(prompt)
         if "اكتب مقدمة فصل" in prompt:

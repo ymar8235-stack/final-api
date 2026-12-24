@@ -241,30 +241,40 @@ def test_the_renderer_draws_intro_sections_examples_and_mcq():
 # model writes well - nothing can, until there is a key.
 
 
-def _stub_model(monkeypatch, *, first_chapter, repair=None, fix_section=None):
+PLAN = {
+    "thesis": "المحاسبة بتسجل وبتفسر.",
+    "topics": [
+        {"id": "t1", "title": "المحاسبة لغة الأعمال", "pages": [3], "importance": "core"},
+        {"id": "t2", "title": "الرصيد الطبيعي", "pages": [4], "importance": "core"},
+        {"id": "t3", "title": "الاعتراف بالإيراد", "pages": [4], "importance": "supporting"},
+    ],
+    "teach_order": ["t1", "t3", "t2"],
+    # the plan's budget has to sum to the brief's per-chapter target:
+    # one chapter, so the brief's 36 pages are 10 per chapter
+    "page_budget": {"t1": 4, "t2": 3, "t3": 3},
+    "assessment_focus": ["t1"],
+    "unanswerable": [],
+}
+
+
+def _stub_model(monkeypatch, *, first_chapter, repair=None, fix_section=None, fix_item=None):
     calls = {"plan": 0, "understand": 0, "sections": 0, "frame": 0, "questions": 0,
-             "repair": 0, "fix_section": 0}
+             "repair": 0, "fix_section": 0, "item": 0}
 
     def fake(prompt, **kwargs):
         if "خطّط فصل" in prompt:
+            # A separate plan call is the request this pipeline no longer makes:
+            # the reading call plans the chapter it just read. Counted so a test
+            # can assert the call is gone rather than trusting the comment.
             calls["plan"] += 1
-            return {
-                "thesis": "المحاسبة بتسجل وبتفسر.",
-                "topics": [
-                    {"id": "t1", "title": "المحاسبة لغة الأعمال", "pages": [3], "importance": "core"},
-                    {"id": "t2", "title": "الرصيد الطبيعي", "pages": [4], "importance": "core"},
-                    {"id": "t3", "title": "الاعتراف بالإيراد", "pages": [4], "importance": "supporting"},
-                ],
-                "teach_order": ["t1", "t3", "t2"],
-                # the plan's budget has to sum to the brief's per-chapter target:
-                # one chapter, so the brief's 36 pages are 10 per chapter
-                "page_budget": {"t1": 4, "t2": 3, "t3": 3},
-                "assessment_focus": ["t1"],
-                "unanswerable": [],
-            }
+            return PLAN
         if "اقرا الفصل كله" in prompt:
             calls["understand"] += 1
-            return {"title_ar": "فصل", "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 3}]}
+            return {
+                "title_ar": "فصل",
+                "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 3}],
+                "plan": PLAN,
+            }
         if "اكتب قسم واحد" in prompt:
             # the chapter is written one section at a time now
             calls["sections"] += 1
@@ -280,12 +290,22 @@ def _stub_model(monkeypatch, *, first_chapter, repair=None, fix_section=None):
         if "اكتب أسئلة فصل" in prompt:
             calls["questions"] += 1
             return {"questions": first_chapter["questions"]}
-        if "صياغته محتاجة تتصلّح" in prompt:
-            # the readability rewrite, one section at a time
+        if "رفضها المراجع" in prompt:
+            calls["item"] += 1
+            if fix_item is not None:
+                return fix_item
+            return {"items": []}
+        if "من مذكرة الطالب اتكتب" in prompt:
+            # the readability rewrite: every flagged section in one call, so the
+            # answer is a list keyed by section index
             calls["fix_section"] += 1
-            return fix_section if fix_section is not None else {
-                "explanation": first_chapter["sections"][0].get("explanation") or []
-            }
+            # every section the verifier flagged gets the same answer: this stub
+            # is about the shape of the call, not about which sentence was long
+            explanation = (
+                fix_section["explanation"] if fix_section is not None
+                else first_chapter["sections"][0].get("explanation") or []
+            )
+            return {"sections": [{"index": i, "explanation": explanation} for i in range(8)]}
         calls["repair"] += 1
         return dict(repair if repair is not None else first_chapter)
 
@@ -317,20 +337,36 @@ def test_the_chain_runs_end_to_end_and_verifies(monkeypatch):
     assert calls["understand"] == 1
     # one call per plan topic, and the frame and questions written once each
     assert calls["sections"] == 3 and calls["frame"] == 1 and calls["questions"] == 1
+    # and no separate planning call: the reading call returns the plan with the
+    # reading, which is one request less for every chapter of every book
+    assert calls["plan"] == 0
     assert model["chapters"] and model["verification"]["ok"]
     assert model["totals"]["questions"] == 2
 
 
-def test_a_chapter_that_fails_verification_goes_back_once_and_then_ships(monkeypatch):
+def test_an_item_failure_is_repaired_without_the_whole_chapter_rewrite(monkeypatch):
+    """The call that costs the most is the one that never landed.
+
+    A blocking failure on a single point used to be sent as the whole chapter,
+    with 24,000 characters of chapter JSON, asking for the chapter back - the
+    exact shape that truncated on every model in the chain. It now goes to the
+    item repair, which is a few hundred tokens, and the rewrite is not paid for.
+    """
     from final_engine import booklet_agent
 
     broken = written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}])
-    calls = _stub_model(monkeypatch, first_chapter=broken, repair=written_chapter())
+    good = written_chapter()["points"][0]
+    calls = _stub_model(
+        monkeypatch,
+        first_chapter=broken,
+        fix_item={"items": [{"list": "points", "index": 0, "item": good}]},
+    )
     model = booklet_agent.build_booklet(
         SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
         title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
     )
-    assert calls["repair"] == 1
+    assert calls["item"] == 1
+    assert calls["repair"] == 0, "the whole-chapter rewrite must not be paid for"
     assert model["verification"]["ok"]
     assert model["chapters"][0]["points"][0]["text"].endswith("القرار.")
 
@@ -344,7 +380,7 @@ def test_a_chapter_that_never_passes_is_dropped_not_shipped(monkeypatch):
     from final_engine import booklet_agent
 
     broken = written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}])
-    _stub_model(monkeypatch, first_chapter=broken, repair=broken)
+    _stub_model(monkeypatch, first_chapter=broken, fix_item={"items": []})
     with pytest.raises(booklet_agent.NothingToShip) as raised:
         booklet_agent.build_booklet(
             SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
