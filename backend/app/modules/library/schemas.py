@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 class QualityOut(BaseModel):
@@ -126,6 +126,34 @@ class TableOut(BaseModel):
     cols: int | None = None
     cells: list[list[str]] | list[str] | None = None
     parsed: bool | None = None
+
+    @field_validator("header", mode="before")
+    @classmethod
+    def _header_cells_are_text(cls, value):
+        """A header row can be ragged: an empty cell is stored as null.
+
+        Five pages of a real 148-page book returned a bare 500 because of this -
+        the extractor writes null for an empty header cell and `list[str]` refuses
+        it, so the whole page's segments route failed. An empty cell is text that
+        happens to be empty, not a reason to refuse the page.
+        """
+        if value is None or not isinstance(value, (list, tuple)):
+            return value
+        return ["" if cell is None else str(cell) for cell in value]
+
+    @field_validator("cells", mode="before")
+    @classmethod
+    def _body_cells_are_text(cls, value):
+        if value is None or not isinstance(value, (list, tuple)):
+            return value
+
+        def one(cell):
+            return "" if cell is None else str(cell)
+
+        return [
+            [one(cell) for cell in row] if isinstance(row, (list, tuple)) else one(row)
+            for row in value
+        ]
 
 
 class SegmentOut(BaseModel):

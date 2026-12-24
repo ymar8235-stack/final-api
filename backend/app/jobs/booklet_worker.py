@@ -291,33 +291,18 @@ def _detail_json(payload: dict, limit: int = 8000) -> str:
     return text
 
 
-# Why a job failed, in a closed set, because each one implies a different next
-# action and the app decides what to offer from it:
-#   no_text  the book has no readable text there - a better upload is the only fix
-#   quota    every provider bucket was spent - safe to retry after the reset
-#   blocked  something outside the model: state, dependency or configuration
-#   model    the model answered and the answer was unusable
-FAIL_CODES = ("no_text", "quota", "blocked", "model")
-
-
-def _fail(job_id: uuid.UUID, message: str, detail: str | None = None,
-          code: str | None = None) -> None:
+def _fail(job_id: uuid.UUID, message: str, detail: str | None = None) -> None:
     """Mark the job failed, and say so on stdout first.
 
     The printed line is not decoration: two stalls tonight printed nothing, and
     the missing line was the whole cost of finding them.
-
-    `code` is what the app acts on. It is stored as a column rather than parsed
-    out of the message, so rewording a message cannot change a decision.
     """
-    if code is not None and code not in FAIL_CODES:
-        raise ValueError(f"unknown failure code {code!r}")
     print(f"booklet job {job_id} FAILED: {message} | {(detail or '')[-500:]}", flush=True)
     with _session() as session:
         session.execute(
             text(
                 "UPDATE booklet_jobs SET status = 'failed', stage = 'failed', "
-                "error = :msg, code = :code, updated_at = now(), "
+                "error = :msg, updated_at = now(), "
                 # merged, not replaced: chapters already written stay in the row
                 # so a retry does not pay for them again
                 "result = COALESCE(result, '{}'::jsonb) || CAST(:result AS jsonb) "
@@ -325,7 +310,6 @@ def _fail(job_id: uuid.UUID, message: str, detail: str | None = None,
             ),
             {
                 "msg": message,
-                "code": code,
                 "result": json.dumps(
                     {
                         "error_detail": _tail(detail),
@@ -336,35 +320,6 @@ def _fail(job_id: uuid.UUID, message: str, detail: str | None = None,
                 ),
                 "id": job_id,
             },
-        )
-        session.commit()
-
-
-def record_plan(job_id: uuid.UUID, chapters_planned: int, page_budget: int | None = None) -> None:
-    """Record how many chapters the booklet will have and what each may spend.
-
-    Called by whoever ran the planner, with its own two numbers: this function
-    does not guess them. They live on the whole-book row because that is where
-    they are decided, and a chapter row reads them from there rather than
-    carrying a copy that can disagree.
-
-    Same transaction as the first chapter checkpoint is not required here - the
-    numbers describe the plan, and a plan that is written a moment before the
-    first chapter is still the plan - but it is written once, before any chapter
-    is charged for, so the ceiling exists before the spending does.
-    """
-    if chapters_planned < 1:
-        raise ValueError("a booklet has at least one chapter")
-    if page_budget is not None and page_budget < 1:
-        raise ValueError("a page budget is at least one page")
-    with _session() as session:
-        session.execute(
-            text(
-                "UPDATE booklet_jobs SET chapters_planned = :planned, "
-                "page_budget = :budget, updated_at = now() "
-                "WHERE id = :id AND chapter_n IS NULL"
-            ),
-            {"planned": chapters_planned, "budget": page_budget, "id": job_id},
         )
         session.commit()
 
@@ -398,7 +353,7 @@ def _fail_or_requeue(job_id: uuid.UUID, exc: BaseException) -> None:
               f"back in the queue", flush=True)
         _requeue(job_id)
     else:
-        _fail(job_id, BOOKLET_FAILED, f"{type(exc).__name__}: {exc}", code="blocked")
+        _fail(job_id, BOOKLET_FAILED, f"{type(exc).__name__}: {exc}")
 
 
 def _keep_chapters(job_id: uuid.UUID, chapters: list[dict]) -> None:
@@ -467,7 +422,7 @@ class _Plan:
     finished: list[dict] = field(default_factory=list)
     already: list[dict] = field(default_factory=list)
     drafts: dict = field(default_factory=dict)
-    problem: tuple[str, str, str] | None = None
+    problem: tuple[str, str] | None = None
 
 
 def _load(job_id: uuid.UUID) -> _Plan | None:
@@ -487,15 +442,15 @@ def _load(job_id: uuid.UUID) -> _Plan | None:
         )
         document = session.scalar(select(Document).where(Document.id == job.document_id))
         if document is None:
-            plan.problem = (BOOKLET_FAILED, "document disappeared", "blocked")
+            plan.problem = (BOOKLET_FAILED, "document disappeared")
             return plan
         blob = session.scalar(select(DocumentBlob).where(DocumentBlob.id == document.blob_id))
         if blob is None or blob.extraction_state != "extracted":
-            plan.problem = (BOOKLET_FAILED, "blob is not extracted", "blocked")
+            plan.problem = (BOOKLET_FAILED, "blob is not extracted")
             return plan
         segments = _segments(session, blob.id)
         if not segments:
-            plan.problem = (BOOKLET_FAILED, "no segments", "no_text")
+            plan.problem = (BOOKLET_FAILED, "no segments")
             return plan
 
         params = job.params or {}
@@ -557,16 +512,30 @@ def _build(job_id: uuid.UUID) -> None:
 
     # Imported late: the engine is heavy, and a worker that starts fast answers
     # an empty queue fast.
-    from final_engine import booklet_agent, booklet_render, llm
+    from final_engine import booklet_agent, booklet_render, llm  # noqa: F401
 
     if not llm.configured():
-        _fail(job_id, NO_MODEL, "llm not configured", code="blocked")
+        _fail(job_id, NO_MODEL, "llm not configured")
         return
 
     deadline = deadline_seconds()
     print(f"booklet job {job_id} chapter={plan.chapter_n} provider={llm.provider_label()} "
           f"deadline_before={llm.remaining()} deadline_seconds={deadline} "
           f"neurons_today={llm.neurons_spent()} chain={llm.describe_chain()}", flush=True)
+
+    if plan.chapter_n is None:
+        # A whole book: how many chapters are planned, and what each may spend in
+        # pages — once, before the first chapter is charged. The shelf reads these
+        # while the booklet is still being written, and the budget is what the
+        # writer fills toward. Both come from the engine's own plan.
+        spans = booklet_agent.extract.chapter_spans(plan.segments)
+        chapters = max(1, len(spans))
+        pages_total = int(plan.brief.get("pages") or 0)
+        record_plan(
+            job_id,
+            chapters_planned=chapters,
+            page_budget=max(1, pages_total // chapters) if pages_total else None,
+        )
 
     _progress(job_id, stage="building", pct=15)
     llm.start_calls()
@@ -592,7 +561,7 @@ def _build(job_id: uuid.UUID) -> None:
         )
     except booklet_agent.NoSuchChapter as exc:
         # The book has chapters and not this one. The student gets the list.
-        _fail(job_id, str(exc), traceback.format_exc(), code="blocked")
+        _fail(job_id, str(exc), traceback.format_exc())
         return
     except booklet_agent.NothingToShip as exc:
         # Everything was written and everything was dropped by the verifier.
@@ -604,13 +573,12 @@ def _build(job_id: uuid.UUID) -> None:
             _detail_json(
                 {"dropped": getattr(exc, "dropped", []), "calls": _calls_today()},
             ),
-            code="model",
         )
         return
     except llm.LLMBudgetExhausted as exc:
         # The free allowance for today is gone. The student gets a sentence
         # about tomorrow, not a stack trace about quota.
-        _fail(job_id, str(exc), "daily neuron budget spent", code="quota")
+        _fail(job_id, str(exc), "daily neuron budget spent")
         return
     except llm.LLMError as exc:
         # Every model in the chain failed, or the deadline ran out. The student
@@ -618,7 +586,7 @@ def _build(job_id: uuid.UUID) -> None:
         # took, so "cloudflare:@cf/qwen/qwen3.8-27b 429" is in the row and not
         # only in the logs.
         took = round(time.time() - started_build, 1)
-        _fail(job_id, MODEL_UNAVAILABLE, f"{exc} | {took}s of {deadline}s", code="model")
+        _fail(job_id, MODEL_UNAVAILABLE, f"{exc} | {took}s of {deadline}s")
         return
     finally:
         llm.clear_deadline()
@@ -638,7 +606,7 @@ def _build(job_id: uuid.UUID) -> None:
             data = open(pdf_path, "rb").read()
     except RuntimeError as exc:
         if "no Chrome" in str(exc) or "weasyprint is not installed" in str(exc):
-            _fail(job_id, NO_ENGINE, str(exc), code="blocked")
+            _fail(job_id, NO_ENGINE, str(exc))
             return
         raise
 

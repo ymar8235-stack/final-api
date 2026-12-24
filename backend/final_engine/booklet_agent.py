@@ -123,11 +123,46 @@ class NothingToShip(RuntimeError):
 # How much of a chapter goes into one prompt. Gemini Flash handles far more, but
 # a smaller, well-marked window keeps the model's attention on the page it is
 # citing instead of the middle of a 200-page chapter.
+_EXAMPLE_LABEL = re.compile(r"^(مثال|نشاط|تمرين|تدريب)\b")
+
 CHAPTER_CHAR_BUDGET = 26000
 
 
-def chapter_text(pages_text: dict[int, str], start: int, end: int, budget: int = CHAPTER_CHAR_BUDGET) -> str:
-    """The chapter as the prompt sees it: paragraph, then the page it came from."""
+def chapter_text(pages_text: dict[int, str], start: int, end: int, budget: int | None = None) -> str:
+    """The chapter as the prompt sees it: paragraph, then the page it came from.
+
+    It used to stop at a character budget and print «[باقي الفصل مقصوص لتوفير
+    المساحة]» in place of the rest — a marker in a student's booklet and a chapter
+    whose last third was never read. The chapter is read whole now: `chapter_windows`
+    splits a long one into consecutive page ranges, so nothing needs cutting and
+    nothing needs marking. `budget` is kept in the signature for callers that still
+    pass it, and ignored.
+    """
+    parts: list[str] = []
+    for page in range(start, end + 1):
+        text = (pages_text.get(page) or "").strip()
+        if not text:
+            continue
+        parts.append(f"{prompts.PAGE_MARK.format(page=page)}\n{text}\n")
+    return "\n".join(parts)
+
+
+def chapter_windows(pages_text: dict[int, str], start: int, end: int,
+                    budget: int = CHAPTER_CHAR_BUDGET) -> list[tuple[int, int, str]]:
+    """The chapter cut into consecutive page ranges, each inside the budget.
+
+    The old `chapter_text` stopped at the budget and marked the rest as cut. A
+    twelve-page Arabic chapter is about 30,000 characters, so on a real textbook
+    the model read six sevenths of the chapter and the last pages were dropped
+    with a marker nobody reads: a booklet that quietly omits the end of a chapter
+    looks finished and is wrong, and nothing errors.
+
+    Reading it in windows costs one call per window and loses nothing: the pages
+    are already numbered, so the split is free and every claim still carries the
+    page it came from.
+    """
+    windows: list[tuple[int, int, str]] = []
+    ws: int | None = None
     parts: list[str] = []
     used = 0
     for page in range(start, end + 1):
@@ -135,12 +170,54 @@ def chapter_text(pages_text: dict[int, str], start: int, end: int, budget: int =
         if not text:
             continue
         chunk = f"{prompts.PAGE_MARK.format(page=page)}\n{text}\n"
-        if used + len(chunk) > budget:
-            parts.append(f"{prompts.PAGE_MARK.format(page=page)}\n[باقي الفصل مقصوص لتوفير المساحة]\n")
-            break
+        if parts and used + len(chunk) > budget:
+            windows.append((ws or page, page - 1, "\n".join(parts)))
+            ws, parts, used = page, [], 0
+        if ws is None:
+            ws = page
         parts.append(chunk)
         used += len(chunk)
-    return "\n".join(parts)
+    if parts:
+        windows.append((ws or start, end, "\n".join(parts)))
+    return windows or [(start, end, "")]
+
+
+def merge_understandings(parts: list[dict], *, title_ar: str) -> dict:
+    """One understanding from several windows: a dedupe of what each window said.
+
+    Same rule as the questions: an idea that two windows both report is one idea,
+    and it keeps the page of the first window that saw it. Nothing is invented to
+    fill a window that came back thin.
+    """
+    merged: dict = {
+        "title_ar": title_ar, "main_ideas": [], "sections": [], "terms": [],
+        "differences": [], "depends_on": [], "leads_to": [], "exam_likely": [], "skip": [],
+    }
+    seen: dict[str, set] = {k: set() for k in ("main_ideas", "sections", "terms",
+                                               "differences", "depends_on", "leads_to",
+                                               "exam_likely", "skip")}
+
+    def key_of(item) -> str:
+        if isinstance(item, dict):
+            for field in ("idea", "title", "term", "between", "topic"):
+                if item.get(field):
+                    return " ".join(str(item[field]).split())[:120]
+            return " ".join(str(sorted(item.items()))[:1])[:120]
+        return " ".join(str(item).split())[:120]
+
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        for field, bucket in merged.items():
+            if field == "title_ar":
+                continue
+            for item in (part.get(field) or []):
+                k = key_of(item)
+                if not k or k in seen[field]:
+                    continue
+                seen[field].add(k)
+                bucket.append(item)
+    return merged
 
 
 def pages_from_segments(segments: list[dict]) -> dict[int, str]:
@@ -187,18 +264,24 @@ def write_chapter(
     # a true quotation into a blocking failure.
     pages_map = book_pages or {page: body for page, body in _pages_of(text)}
 
-    understanding = llm.complete_json(
-        prompts.UNDERSTAND_PROMPT.format(
-            book_title=book_title,
-            page_start=page_start,
-            page_end=page_end,
-            page_mark=prompts.PAGE_MARK.format(page="12"),
-            brief=spec.brief_text(brief),
-            chapter_text=text,
-        ),
-        system=prompts.UNDERSTAND_SYSTEM,
-        max_tokens=2000,
-    )
+    windows = chapter_windows(pages_map, page_start, page_end)
+    if len(windows) == 1 and not windows[0][2]:
+        windows = [(page_start, page_end, text)]
+    readings: list[dict] = []
+    for ws, we, window_text in windows:
+        readings.append(llm.complete_json(
+            prompts.UNDERSTAND_PROMPT.format(
+                book_title=book_title,
+                page_start=ws,
+                page_end=we,
+                page_mark=prompts.PAGE_MARK.format(page="12"),
+                brief=spec.brief_text(brief),
+                chapter_text=window_text,
+            ),
+            system=prompts.UNDERSTAND_SYSTEM,
+            max_tokens=2000,
+        ))
+    understanding = readings[0] if len(readings) == 1 else merge_understandings(readings, title_ar=title_ar)
     if plan is None:
         try:
             plan = planner.build_plan(
@@ -936,17 +1019,26 @@ def write_chapter_blocks(
     def model(**kwargs) -> dict:
         topic_title = kwargs.get("title") or ""
         source_text = (kwargs.get("text") or "")[:12000]
+        want = max(1, int(kwargs.get("want") or 1))
         for attempt in (1, 2):
-            calls.append({"call": "paragraph", "topic": topic_title, "attempt": attempt})
+            calls.append({"call": "paragraph", "topic": topic_title, "attempt": attempt,
+                          "paragraphs_wanted": want})
+            prompt = prompts.PARAGRAPH_PROMPT.format(
+                title_ar=title_ar,
+                topic_title=topic_title,
+                brief=spec.brief_text(brief),
+                source_text=source_text,
+            )
+            if want > 1:
+                prompt += (
+                    f"\n\nاكتب {want} فقرات، كل فقرة عن جزء مختلف من النص: "
+                    "تعريف، خاصية، مثال، تحذير، مقارنة. ما تكررش نفس الفكرة في فقرتين، "
+                    "ولو النص مش كفاية لجزء منهم اكتب اللي تقدر عليه بس."
+                )
             got = llm.complete_json(
-                prompts.PARAGRAPH_PROMPT.format(
-                    title_ar=title_ar,
-                    topic_title=topic_title,
-                    brief=spec.brief_text(brief),
-                    source_text=source_text,
-                ),
+                prompt,
                 system=prompts.PARAGRAPH_SYSTEM,
-                max_tokens=1200,
+                max_tokens=1200 + 500 * max(0, want - 1),
             )
             paragraphs = [
                 str(x).strip() for x in (got.get("paragraphs") or []) if str(x).strip()
@@ -959,6 +1051,19 @@ def write_chapter_blocks(
             calls[-1]["rejected"] = verdict["bad"]
         return {"paragraphs": []}
 
+    drops: list[dict] = []
+    # The depth floor, decided before the chapter is cut: a 24-page unit with six
+    # topics owes four paragraphs each. It is a floor against the source, not a
+    # licence to pad — a topic whose pages support two writes two and says so.
+    min_paragraphs = 1
+    if page_budget:
+        candidates = sum(
+            1 for seg in (segments or [])
+            if seg.get("kind") == "heading"
+            and page_start <= (seg.get("page") or 0) <= page_end
+            and extract.is_topic_heading(seg.get("text") or "")
+        ) or 1
+        min_paragraphs = max(1, round(int(page_budget) / candidates))
     topics, paragraph_calls = extract.chapter_blocks(
         title=title_ar,
         pages=pages_text,
@@ -969,13 +1074,31 @@ def write_chapter_blocks(
         brief=brief,
         max_topics=max_topics,
         reuse_book_prose=reuse_book_prose,
+        min_paragraphs=min_paragraphs,
+        drops=drops,
     )
 
     questions: list[dict] = []
     want = int(brief.get("questions_per_chapter") or 0)
+    plan = None
     if page_budget and not want:
-        # the budget decides how much a chapter carries, not the source's length
-        want = extract.plan_for_budget(page_budget, len(topics))["questions"]
+        # the budget decides how much a chapter carries, not the source's length —
+        # but only up to what the book can actually answer
+        facts = sum(
+            len(b.get("items") or []) + len(b.get("rows") or []) + len(b.get("paragraphs") or [])
+            for t in topics
+            for b in t["blocks"]
+        )
+        # the book's own worked examples: «مثال», «نشاط», «تمرين» are how an
+        # Egyptian textbook marks one, and a revision booklet needs them
+        examples = sum(
+            1 for seg in (segments or [])
+            if page_start <= (seg.get("page") or 0) <= page_end
+            and _EXAMPLE_LABEL.match((seg.get("text") or "").strip())
+        )
+        plan = extract.plan_for_budget(page_budget, len(topics), source_facts=facts,
+                                       worked_examples=examples)
+        want = plan["questions"]
     if want:
         calls.append({"call": "questions", "topic": title_ar})
         body = " ".join(
@@ -1023,9 +1146,13 @@ def write_chapter_blocks(
     )
     return {
         "chapter": chapter,
+        "plan": plan,
         "calls": calls,
         "call_count": len(calls),
         "paragraph_calls": paragraph_calls,
+        # what the book offered and the engine refused to print, and why: a table
+        # whose words do not verify is dropped, and the drop is not silent
+        "drops": drops,
         "extracted_topics": sum(
             1 for t in topics if any(b.get("source") == "extract" for b in t["blocks"])
         ),

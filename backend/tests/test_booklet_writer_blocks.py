@@ -8,6 +8,7 @@ booklet one shared free tier can carry.
 from __future__ import annotations
 
 from final_engine import booklet_agent as agent
+from final_engine import booklet_extract as extract
 from final_engine import booklet_blocks as B
 
 BOOK = """
@@ -20,6 +21,11 @@ BOOK = """
 """
 
 THIN = "عنوان بلا نص يشرحه"
+
+# A page that can answer a lot, for the tests about the budget rather than the source.
+RICH = BOOK + "\n" + "\n".join(
+    f"{i}. مورد رقم {i}: يوجد بكميات محدودة وله ثمن." for i in range(1, 41)
+)
 
 
 def _stub(monkeypatch, *, paragraphs=("عنوان بلا نص.",), questions=None):
@@ -132,8 +138,12 @@ def test_a_paragraph_with_words_the_book_does_not_have_is_regenerated_then_dropp
 
 def test_the_page_budget_decides_how_much_a_chapter_carries(monkeypatch):
     """A thin chapter in a 50-page booklet still owes the student its pages: the
-    budget sets the questions, not the length of the source."""
+    budget sets the questions, not the length of the source. Extraction is stubbed
+    here with a page that can answer plenty, because the source is not what this
+    test is about."""
     _stub(monkeypatch)
+    rich = [{"title": "موضوع", "blocks": [{"type": "list", "items": [f"بند {i}" for i in range(40)]}]}]
+    monkeypatch.setattr(extract, "chapter_blocks", lambda **kw: (rich, 0))
     small = agent.write_chapter_blocks(
         n=1, title_ar="الفصل الأول", pages_text={1: BOOK}, page_start=1, page_end=1,
         brief={}, page_budget=2,
@@ -143,3 +153,27 @@ def test_the_page_budget_decides_how_much_a_chapter_carries(monkeypatch):
         brief={}, page_budget=12,
     )
     assert len(large["chapter"]["questions"]) > len(small["chapter"]["questions"])
+
+
+def test_the_book_caps_the_budget_and_the_chapter_says_so(monkeypatch):
+    """A source that supports eight answerable facts cannot fill twenty-four
+    questions. The chapter comes out short with the reason recorded, not padded."""
+    from final_engine import booklet_extract as E
+
+    plan = E.plan_for_budget(12, 6, source_facts=4)
+    assert plan["questions"] == 8
+    assert plan["short_of_budget"] is True
+    assert "8" in plan["reason"] and "60" in plan["reason"]
+
+
+def test_the_budget_names_what_the_book_could_not_fill():
+    """A short booklet has to be able to say which part was missing, in words a
+    person can repeat, so a thin book and a writer that did not try are told apart."""
+    from final_engine import booklet_extract as E
+    short = E.plan_for_budget(24, 3, source_facts=10, worked_examples=1)
+    assert short["short_of_budget"] is True
+    assert "3 topics for 24 pages" in short["reason"]
+    assert "1 worked example," in short["reason"]
+    full = E.plan_for_budget(24, 12, source_facts=100, worked_examples=6)
+    assert full["short_of_budget"] is False and full["reason"] == ""
+    assert full["topics_wanted"] == 12 and full["min_paragraphs_per_topic"] == 2

@@ -9,7 +9,10 @@ was filled. A `defs` block from a regex over a textbook definition and a `defs`
 block from a model draw the same page, which is the point.
 """
 
+
+
 from __future__ import annotations
+import re
 
 import os
 
@@ -159,10 +162,61 @@ ol.sub > li { margin-bottom: .3mm; }
 """
 
 
+_NUMBER_RUN = re.compile(r"[0-9\u0660-\u0669]+(?:\s*[-–]\s*[0-9\u0660-\u0669]+)?")
+
+dropped_chars: set[str] = set()
+
+_UNDRAWABLE = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f"  # control bytes: what the boxes actually were
+    "\ue000-\uf8ff"      # private use: the segmenter's own symbols
+    "\ufffd"               # the replacement character
+    "\u25a0-\u25ff"       # geometric shapes, the box itself
+    "\u2600-\u27bf"       # symbols and dingbats the Arabic face has no glyph for
+    "]"
+)
+
+
+_SEPARATED_NUMBER = re.compile(
+    r"([0-9\u0660-\u0669]+)\s*[-–]\s*([0-9\u0660-\u0669]+)"
+)
+
+
+def keep_number_order(text: str) -> str:
+    """«١-٢» prints as «٢-١» unless the hyphen is anchored.
+
+    Arabic-Indic digits are bidi class AN and the hyphen between them is a
+    neutral: in a right-to-left line that neutral takes the paragraph direction and
+    the two numbers swap places, so a student looking for lesson 2 of unit 1 is
+    sent to lesson 1 of unit 2. Isolate characters (U+2066) are dropped by the
+    shaper and a dir="ltr" span does not survive either — both measured on the
+    text layer. A left-to-right mark on each side of the hyphen does survive it:
+    the extracted text then reads ١ then - then ٢ in that order.
+    """
+    return _SEPARATED_NUMBER.sub(
+        lambda m: f"{m.group(1)}\u200e-\u200e{m.group(2)}", text or ""
+    )
+
+
+def drawable(text: str) -> str:
+    """What the page can actually print.
+
+    A character the font has no glyph for is drawn as an empty box, and a run of
+    them is a line the student cannot read — «معامل الارتباط الخطي □ □ □ الشكل □».
+    A missing glyph has to be invisible, not a visible failure, so anything the
+    Kufi face cannot draw becomes a space. What was dropped is recorded on the
+    module so the segmenter's output can be inspected later.
+    """
+    body = str(text if text is not None else "")
+    dropped = _UNDRAWABLE.findall(body)
+    if dropped:
+        dropped_chars.update(dropped)
+    return _UNDRAWABLE.sub(" ", body)
+
+
 def _esc(text) -> str:
     from html import escape
 
-    return escape(arabic_digits(str(text if text is not None else "")))
+    return escape(keep_number_order(arabic_digits(drawable(text))))
 
 
 def _doc_head(doc: dict) -> str:
@@ -233,14 +287,39 @@ def _block(blk: dict) -> str:
     raise blocks.SchemaError([f"no renderer for block {kind!r}"])
 
 
+def _ordinal(tp: dict) -> str:
+    """The topic's number, unless the title already begins with one.
+
+    «٢. ١-٢ الانحدار» is two numbers in a row and reads as noise; the book's own
+    section number belongs in the title, and the ordinal then has nothing to add.
+    """
+    title = str(tp.get("title") or "")
+    if re.match(r"^\s*[0-9\u0660-\u0669]+\s*[-–]", title):
+        return ""
+    return f"{tp.get('n')}."
+
+
+def _title_html(title) -> str:
+    """A title whose section number reads the way the book prints it.
+
+    «١-٢» is digits and a hyphen; in a right-to-left line the bidi algorithm runs
+    them the other way and it prints «٢-١», which is the wrong lesson. Isolate
+    characters did not survive the layout engine, so the number run gets a span
+    with its own direction.
+    """
+    from html import escape
+
+    return escape(keep_number_order(arabic_digits(drawable(title))))
+
+
 def _topic(tp: dict) -> str:
     if not tp.get("blocks"):
         # a heading with nothing under it printed a square and a line of air
         return ""
     body = "".join(_block(b) for b in tp.get("blocks") or [])
     return f"""<div class="topic">
-  <div class="topic-h"><span class="sq"></span><span class="n">{_esc(tp.get('n'))}.</span>
-    <span>{_esc(tp.get('title'))}</span></div>
+  <div class="topic-h"><span class="sq"></span><span class="n">{_esc(_ordinal(tp))}</span>
+    <span>{_title_html(tp.get('title'))}</span></div>
   <div class="topic-body">{body}</div>
 </div>"""
 
