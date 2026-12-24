@@ -464,6 +464,7 @@ class _Plan:
     drafts: dict = field(default_factory=dict)
     writer: str = "model_first"
     questions_from_book: bool = False
+    rebuild: bool = False
     page_budget: int | None = None
     problem: tuple[str, str] | None = None
 
@@ -507,6 +508,7 @@ def _load(job_id: uuid.UUID) -> _Plan | None:
         plan.brief = booklet_spec.normalize(params.get("brief") or {})
         plan.writer = str(params.get("writer") or "model_first")
         plan.questions_from_book = str(params.get("questions") or "") == "from_book"
+        plan.rebuild = bool(params.get("rebuild"))
         plan.page_budget = job.page_budget
         # Chapters already written are kept in result.chapters, so a quota wall,
         # a crash or a redeploy resumes the booklet instead of paying for the
@@ -598,7 +600,7 @@ def _build(job_id: uuid.UUID) -> None:
             student=plan.student,
             source_pages=plan.page_count,
             chapters_en=plan.chapters_en,
-            existing=plan.already,
+            existing=[] if plan.rebuild else plan.already,
             chapters=[plan.chapter_n] if plan.chapter_n else None,
             on_chapter=lambda chapter: _keep_chapters(job_id, plan.already + [chapter]),
             drafts=plan.drafts,

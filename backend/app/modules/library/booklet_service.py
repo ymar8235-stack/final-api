@@ -109,6 +109,13 @@ def request(
             if questions not in ("from_book", "writer"):
                 raise Conflict("مفيش مصدر أسئلة بالاسم ده.")
             params["questions"] = questions
+    if regenerate:
+        # A rebuild is a rebuild: the worker must not resume a chapter that a
+        # previous run left finished, whether it lives in this row's `result` or
+        # in its own row. Without this, regenerate returned the old booklet with
+        # the old questions and zero model calls, and looked like a success.
+        params = dict(params or {})
+        params["rebuild"] = True
     job = get(db, document.id, chapter)
 
     if job is None:
