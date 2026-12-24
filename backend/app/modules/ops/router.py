@@ -17,6 +17,7 @@ Two rules, both learned the hard way:
 from __future__ import annotations
 
 import hmac
+import traceback
 import uuid
 
 from fastapi import APIRouter, Depends, Header
@@ -26,7 +27,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.errors import NotFound
-from app.modules.library.models import BookletJob
+from app.modules.library.models import BookletJob, Document, Segment
 
 router = APIRouter(prefix="/ops", tags=["ops"])
 
@@ -92,4 +93,67 @@ def booklet_job_detail(
         # empty job.
         "draft_text": _draft_text(result),
         "drafts": result.get("drafts") or {},
+    }
+
+@router.get("/segments/{document_id}/pages/{page_number}")
+def page_segments_diagnostic(
+    document_id: uuid.UUID,
+    page_number: int,
+    x_service_key: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    """Why the student segments route 500s on one page, with the live data in place.
+
+    The student route is a bare 500 when serialisation throws, and the row that
+    caused it cannot be read from a log anybody here can reach. This returns the
+    exception and the offending segment's own fields instead, behind the same key
+    as the rest of the ops surface, so a real book's real page can be diagnosed
+    without handing anybody a database password.
+    """
+    if not _authorised(x_service_key):
+        raise NotFound("no such route")
+
+    document = db.get(Document, document_id)
+    if document is None:
+        raise NotFound("no such document")
+
+    rows = list(
+        db.scalars(
+            select(Segment)
+            .where(
+                Segment.blob_id == document.blob_id,
+                Segment.page_number == page_number,
+            )
+            .order_by(Segment.order_index)
+        )
+    )
+    out = []
+    for row in rows:
+        try:
+            payload = {
+                "id": str(row.id),
+                "kind": row.kind,
+                "page_number": row.page_number,
+                "chars": len(row.text or ""),
+                "block_id": row.block_id,
+                "confidence": row.confidence,
+                "bbox": getattr(row, "bbox", None),
+                "table": getattr(row, "table", None),
+            }
+            out.append({"ok": True, "segment": payload})
+        except Exception as exc:  # noqa: BLE001 - the point is to report it
+            out.append(
+                {
+                    "ok": False,
+                    "segment_id": str(getattr(row, "id", "")),
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "traceback": traceback.format_exc()[-4000:],
+                }
+            )
+    return {
+        "document_id": str(document_id),
+        "page_number": page_number,
+        "segments": len(rows),
+        "problems": [item for item in out if not item["ok"]],
+        "items": out[:200],
     }
