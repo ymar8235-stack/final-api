@@ -13,8 +13,10 @@ import json
 from pathlib import Path
 
 import pymupdf
+import pytest
 from sqlalchemy import text
 
+from app.jobs import ingest_worker
 from app.modules.study import engine_pool
 from tests.test_upload import _drain_worker, _student_with_profile, _upload
 
@@ -63,6 +65,16 @@ def test_block_id_is_stored_and_reaches_the_engine(client, db):
 
 def test_null_block_id_round_trips_as_null(client, db, tmp_path):
     """A page the extractor had no block structure for stays null, never ""."""
+    # The nulls this checks only come from the OCR path, and that path needs the
+    # Arabic traineddata, which is downloaded rather than committed. Without it
+    # the scanned fixture yields no segments and this fails for the wrong reason.
+    tessdata = Path(ingest_worker.settings.tessdata_dir)
+    if not (tessdata / "ara.traineddata").exists():
+        pytest.skip(
+            f"Arabic OCR data missing at {tessdata}/ara.traineddata; "
+            "run scripts/fetch_tessdata.sh to exercise the OCR null-block path"
+        )
+
     headers, _ = _student_with_profile(client, email="nullblocks@example.com")
 
     # An image-only page: the OCR path is the one that reports no block ids.
