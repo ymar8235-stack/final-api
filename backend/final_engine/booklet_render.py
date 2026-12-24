@@ -52,11 +52,10 @@ CSS = """
     content: "FOOTER";
     font-family: "KufiX"; font-size: 7pt; color: #8a93a3; padding-top: 3mm;
   }
-  @bottom-left {
-    content: counter(page, arabic-indic);
-    font-family: "KufiX"; font-weight: 800; font-size: 11.5pt; color: #e8730c;
-    padding-top: 2mm;
-  }
+  /* The page number is stamped after pagination, in `number_pages`. A running
+     CSS counter lost its place when the questions block added a page and the
+     last page printed «٠»: a page numbered zero is worse than no number, and a
+     counter cannot be argued with. */
 }
 @page cover { margin: 0 }
 /* A named page applies to the whole fragmented box, so content that spills past a
@@ -858,8 +857,53 @@ def to_pdf_balanced(model, out_pdf: str, *, engine_name: str | None = None, trie
         gap = round(min(10.0, gap + max(1.5, slack_mm / 2)), 1)
     if best["gap"] != gap:
         best["seconds"] = render(html(model, gap=best["gap"]), out_pdf)
+    number_pages(out_pdf)
     return {"engine": name, "gap_mm": best["gap"], "fills": measure_fill(out_pdf),
             "seconds": round(best["seconds"], 1)}
+
+
+def number_pages(pdf_path: str, *, first: int = 2) -> int:
+    """Stamp the page number on every page after the cover, once pagination is done.
+
+    A running CSS counter printed «٠» on the last page of a five-page booklet -
+    it lost its place when the questions block added a page - and a page numbered
+    zero makes a reader distrust every other number on the sheet. So the number is
+    drawn from the finished page list: page index plus one, in Arabic-Indic
+    digits, bottom-left, in the same orange the counter used.
+
+    Returns how many pages were stamped.
+    """
+    import pymupdf
+
+    from .booklet import arabic_digits
+
+    font_path = os.path.join(FONT_DIR, "KufiX.ttf")
+    if not os.path.exists(font_path):
+        for name in ("Cairo.ttf", "Amiri-Bold.ttf", "Amiri-Regular.ttf"):
+            candidate = os.path.join(FONT_DIR, name)
+            if os.path.exists(candidate):
+                font_path = candidate
+                break
+    doc = pymupdf.open(pdf_path)
+    stamped = 0
+    for index in range(first - 1, doc.page_count):
+        page = doc[index]
+        try:
+            page.insert_font(fontname="pgnum", fontfile=font_path)
+            page.insert_text(
+                (38, page.rect.height - 26),
+                arabic_digits(str(index + 1)),
+                fontname="pgnum",
+                fontsize=11.5,
+                color=(0.91, 0.45, 0.05),
+            )
+        except Exception:
+            # a stamp that fails must not cost the booklet: the page is still there
+            continue
+        stamped += 1
+    doc.saveIncr()
+    doc.close()
+    return stamped
 
 
 def page_png(pdf_path: str, out_png: str, page: int = 1, dpi: int = 200) -> None:
