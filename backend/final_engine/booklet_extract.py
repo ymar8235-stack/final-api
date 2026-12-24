@@ -652,6 +652,89 @@ def topic_name(text: str) -> tuple[str, str]:
     return t.translate(_LATIN_TO_ARABIC), number.translate(_LATIN_TO_ARABIC)
 
 
+_CHAPTER_HEADING = re.compile(r"^(الوحدة|الفصل|الباب)\b")
+_TOC_NUMBER = re.compile(r"^\s*([0-9\u0660-\u0669]{1,3})(?![0-9\u0660-\u0669])")
+
+
+def chapters_from_toc(segments: list[dict], *, page_count: int | None = None) -> list[dict]:
+    """The book's chapters, from its own contents page.
+
+    Without this, a 148-page book was planned as one chapter: the cover said
+    «ص ١ – ١٤٨», six topics had to find their own boundaries, and a cache keyed on
+    "chapter 1" would have stored the whole book as one entry. The contents page is
+    already extracted — it is printed on the first page of every booklet we build —
+    so the spans come from there instead of from guesswork.
+
+    The printed page numbers are the book's own labels, which rarely match PDF page
+    numbers: the offset is measured by finding where the same heading appears in the
+    body, not assumed.
+    """
+    segs = [x for x in (segments or []) if isinstance(x, dict)]
+    segs.sort(key=lambda x: (x.get("page") or 0, x.get("reading_order") or 0, x.get("order_index") or 0))
+
+    # contents entries: a chapter heading, then a page number within the next few
+    # segments (the dot leaders and the number are separate segments in this book)
+    entries: list[dict] = []
+    for i, seg in enumerate(segs):
+        text = (seg.get("text") or "").strip()
+        if seg.get("kind") != "heading" or not _CHAPTER_HEADING.match(text):
+            continue
+        # a contents entry names its chapter: «الوحدة الأولى: الارتباط والانحدار».
+        # The bare «الوحدة» headings in the body are page furniture and would
+        # otherwise each start a chapter of one page.
+        if ":" not in text or len(text.split()) < 3:
+            continue
+        # the page number is the segment with the dot leaders («4 ˅˅˅˅…»); the
+        # «1 - 1» beside it is the lesson id, not a page
+        printed = None
+        fallback = None
+        for nxt in segs[i + 1: i + 5]:
+            text_next = (nxt.get("text") or "").strip()
+            m = _TOC_NUMBER.match(text_next)
+            if not m or "-" in text_next[:8]:
+                continue
+            number = int(m.group(1).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")))
+            if re.search(r"[.\u2026\u00b7\u02c5]{3,}", text_next):
+                printed = number
+                break
+            fallback = fallback if fallback is not None else number
+        printed = printed if printed is not None else fallback
+        if printed is None:
+            continue
+        entries.append({"title": _clean(text)[:90], "printed_page": printed, "toc_page": seg.get("page")})
+
+    if len(entries) < 2:
+        return []
+
+    # the offset between printed page labels and PDF pages, measured from where the
+    # first chapter heading appears again in the body
+    first = entries[0]
+    wanted = _clean(first["title"])[:15]
+    body_pages = [
+        seg.get("page") for seg in segs
+        if seg.get("kind") == "heading"
+        and _clean(seg.get("text") or "")[:15] == wanted
+        and (seg.get("page") or 0) > (first["toc_page"] or 0)
+    ]
+    if body_pages:
+        offset = min(body_pages) - first["printed_page"]
+    else:
+        # the body does not repeat the full chapter title, so the offset comes from
+        # where the contents pages end: the first chapter starts on the page after
+        # the last contents page, and its printed number says which page that is
+        last_toc = max(int(e.get("toc_page") or 0) for e in entries)
+        offset = max(0, (last_toc + 1) - min(int(e["printed_page"]) for e in entries))
+
+    chapters: list[dict] = []
+    for n, entry in enumerate(entries, 1):
+        start = entry["printed_page"] + offset
+        chapters.append({"n": n, "title_ar": entry["title"], "page_start": start})
+    for i, chapter in enumerate(chapters):
+        end = chapters[i + 1]["page_start"] - 1 if i + 1 < len(chapters) else (page_count or chapters[i]["page_start"])
+        chapter["page_end"] = max(chapter["page_start"], end)
+    return chapters
+
+
 def outline(segments: list[dict], *, page_start: int, page_end: int) -> list[dict]:
     """The book's own outline: one node per heading, in document order.
 

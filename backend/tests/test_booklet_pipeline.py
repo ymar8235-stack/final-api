@@ -222,7 +222,11 @@ def test_the_renderer_draws_intro_sections_examples_and_mcq():
         "totals": booklet_spec.totals({"chapters": [written_chapter()]}),
     }
     page = booklet_render.html(model)
-    assert "الفصل في سطور" in page
+    # the intro is printed once: on the cover for a single-chapter booklet, and the
+    # chapter body leaves it out rather than repeating the same paragraph
+    # this is the chapter body: the intro lives on the cover for a one-chapter
+    # booklet, so the body must not print it again
+    assert "الفصل في سطور" not in page
     assert "مثال محلول" in page
     assert "الفهرس" in page
     assert "أحمد عمار" in page

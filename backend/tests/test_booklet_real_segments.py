@@ -146,3 +146,23 @@ def test_a_chapter_longer_than_the_old_cap_is_not_truncated():
     for page in range(1, 13):
         assert f"نص الصفحة" in text
     assert len(text) > A.CHAPTER_CHAR_BUDGET
+
+
+def test_chapter_spans_come_from_the_books_own_contents_page():
+    """A 148-page book was planned as one chapter — the cover said «ص ١ – ١٤٨».
+    The contents page is already extracted, so the spans come from there."""
+    segs = [
+        {"kind": "heading", "page": 4, "text": "الوحدة الأولى: الارتباط والانحدار"},
+        {"kind": "equation", "page": 4, "text": "1 - 1"},
+        {"kind": "paragraph", "page": 4, "text": "4 " + "˅" * 20},
+        {"kind": "heading", "page": 4, "text": "الوحدة الثانية: مقاييس متقدمة في الاحصاء"},
+        {"kind": "equation", "page": 4, "text": "1 - 2"},
+        {"kind": "paragraph", "page": 4, "text": "28 " + "˅" * 20},
+        {"kind": "heading", "page": 6, "text": "الوحدة الأولى: الارتباط والانحدار"},
+        {"kind": "paragraph", "page": 6, "text": "نص الوحدة الأولى"},
+        {"kind": "heading", "page": 30, "text": "الوحدة الثانية: مقاييس متقدمة في الاحصاء"},
+        {"kind": "paragraph", "page": 30, "text": "نص الوحدة الثانية"},
+    ]
+    chapters = E.chapters_from_toc(segs, page_count=60)
+    assert [c["page_start"] for c in chapters] == [6, 30]
+    assert [c["page_end"] for c in chapters] == [29, 60]

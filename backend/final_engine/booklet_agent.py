@@ -1132,6 +1132,21 @@ def write_chapter_blocks(
                 )
             )
 
+    # A question that cites a page outside this chapter did not come from this
+    # chapter. The page number is the cheapest proof of provenance there is: a
+    # statistics chapter cannot answer a question about accounting standards, and
+    # a citation of page 140 in a chapter that runs 8-23 says so in one field.
+    kept_questions = []
+    for q in questions:
+        page = q.get("page")
+        if page is None or page_start <= int(page) <= page_end:
+            kept_questions.append(q)
+        else:
+            drops.append({"dropped": "question", "page": page,
+                          "why": f"cites page {page}, outside the chapter {page_start}-{page_end}",
+                          "text": str(q.get("q") or "")[:90]})
+    questions = kept_questions
+
     answer_key = " | ".join(
         f"({q['n']}: {q['answer'][:60]})" for q in questions if q.get("answer")
     )

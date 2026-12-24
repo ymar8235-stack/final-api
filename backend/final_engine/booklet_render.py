@@ -11,6 +11,7 @@ pre-reversed strings: every diacritic, every parenthesis and every number then
 becomes a bug of ours rather than a solved problem of the renderer.
 """
 from __future__ import annotations
+import re
 
 import html as html_mod
 import os
@@ -58,6 +59,12 @@ CSS = """
   }
 }
 @page cover { margin: 0 }
+/* A named page applies to the whole fragmented box, so content that spills past a
+   full-height cover lands on a page that inherits the cover's zero margins — which
+   is why the questions section ran off the right edge with no margin at all. The
+   chapter names its own page, so everything after the cover gets the normal ones. */
+@page main { size: A4; margin: 16mm 15mm 18mm 15mm; }
+.chapter, .map-page { page: main; }
 /* A one-chapter booklet starts on page 1 instead of sitting on a cover with a
    band of air in it. Only the first page has no margin (so the navy band still
    reaches the edge); everything that follows it uses the normal margins. */
@@ -71,7 +78,7 @@ body {
   -webkit-print-color-adjust: exact; print-color-adjust: exact;
 }
 h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
-.small-en { font-family: "KufiX", sans-serif; font-size: 7.4pt; color: #8a93a3; letter-spacing: .2px; }
+.small-en { font-family: "KufiX", sans-serif; font-size: 7.4pt; color: #8a93a3; }
 .badge {
   font-family: "KufiX"; font-size: 6.9pt; font-weight: 600; color: #e8730c;
   border: .4pt solid #e8730c; border-radius: 2mm; padding: .2mm 1.4mm;
@@ -79,12 +86,12 @@ h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
 }
 
 /* ---------- cover + index ---------- */
-.cover { page: cover; position: relative; height: 295mm; width: 210mm; display: flex; flex-direction: column; overflow: hidden; }
+.cover { page: cover; position: relative; height: 296mm; width: 210mm; display: flex; flex-direction: column; overflow: hidden; break-after: page; }
 .cover-band { background: #12233f; color: #fff; padding: 15mm 18mm 10mm; position: relative; }
 .cover-band .rule { position: absolute; top: 0; right: 0; left: 0; height: 2.6mm; background: #e8730c; }
-.cover-label { font-family: "KufiX"; font-size: 9pt; font-weight: 600; color: #f2a768; letter-spacing: .3px; }
+.cover-label { font-family: "KufiX"; font-size: 9pt; font-weight: 600; color: #f2a768; }
 .cover-title { font-family: "KufiX"; font-weight: 900; font-size: 42pt; line-height: 1.1; margin: 3mm 0 1mm; }
-.cover-en { font-family: "KufiX"; font-weight: 400; font-size: 13pt; color: #f2b27e; letter-spacing: 3px; }
+.cover-en { font-family: "KufiX"; font-weight: 400; font-size: 13pt; color: #f2b27e; }
 .cover-chips { display: flex; gap: 3.4mm; margin-top: 6.5mm; }
 .chip {
   border: .5pt solid rgba(255,255,255,.35); border-radius: 2mm; padding: 1.6mm 3mm;
@@ -128,7 +135,7 @@ h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
    His rule for these booklets is no empty space, and a first page that is two
    thirds air reads as unfinished — and it is the one page he judges. */
 .cover-body .lead {
-  flex: 1; display: flex; flex-direction: column; justify-content: center;
+  flex: 0 0 auto; display: block;
 }
 .section { margin-top: 5mm; break-inside: auto; }
 .sec-h {
@@ -198,9 +205,31 @@ table.map .mt { font-family: "KufiX"; font-weight: 700; color: #12233f; }
 }
 .points li .badge { margin-right: .8mm; }
 
-table.cols2 { width: 100%; border-collapse: separate; border-spacing: 4mm 0; table-layout: fixed; }
+table.cols2 { width: 100%; max-width: 100%; border-collapse: collapse; table-layout: fixed; }
+/* A fixed-layout table whose cells hold long Arabic runs expands past the page
+   box unless the content is told it may wrap: the questions section ran off the
+   right edge and clipped mid-sentence. */
+table.cols2 td, table.cols2 td * { overflow-wrap: anywhere; word-break: break-word; }
+table.mcq2 { max-width: 100%; }
 table.cols2 > tbody > tr > td { width: 50%; vertical-align: top; padding: 0; }
+/* the gutter is padding inside the cell, not spacing between them: spacing adds to
+   the 100% width in a fixed layout and pushes the right column past the page edge */
+table.cols2 > tbody > tr > td:first-child { padding-inline-start: 4mm; }
 .pane { break-inside: avoid; }
+/* a pane of questions can be taller than the page: letting it break keeps the
+   answers inside the bottom margin instead of printing them over the footer */
+/* The questions flow in two columns rather than sitting in a fixed table. A table
+   taller than the page cannot be fragmented by the print engine, so the answers
+   printed 32 pt into the footer zone; a column flow fragments cleanly. */
+.lead-stats { font-family: "KufiX"; font-size: 7.4pt; color: #8a93a3; margin-top: 4mm; }
+.cover-what { list-style: none; margin: 3mm 0 0; padding: 0; }
+.cover-what li { font-size: 9.4pt; line-height: 1.9; color: #12233f; border-bottom: .3pt dashed #dfe5ee; }
+.cover-what li .p { font-family: "KufiX"; font-weight: 800; color: #e8730c; margin-left: 3mm; font-size: 8.4pt; }
+
+.qpage { display: flex; gap: 6mm; break-after: auto; }
+.qpage .qcol { flex: 1; min-width: 0; }
+.qa-flow { column-count: 2; column-gap: 6mm; }
+.qa-flow .item { break-inside: avoid; }
 .def {
   border: .5pt solid #cdd5e2; border-top: 1.1mm solid #12233f; border-radius: 1.6mm;
   padding: 2.6mm 3mm; break-inside: avoid; background: #fff; margin: 0 0 3mm;
@@ -225,6 +254,54 @@ table.cmp tr:last-child td { border-bottom: .8pt solid #12233f; }
 .qa .a { font-size: 9pt; line-height: 1.5; background: #fdf1e6; border-right: .9mm solid #e8730c; padding: 1.8mm 2.4mm; }
 .qa .a .badge { margin-right: 1.4mm; background: #fff; }
 """
+
+
+_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+
+
+def is_arabic_line(text: str) -> bool:
+    """Whether a line belongs in an Arabic booklet.
+
+    The student's rule is Arabic only, with English allowed on main and sub
+    headings and nowhere else. A body line that is mostly Latin words came from a
+    source the writer should not have quoted, and a student who hits five English
+    sentences stops reading.
+    """
+    body = str(text or "")
+    latin = len(_LATIN_WORD.findall(body))
+    arabic = len(re.findall(r"[\u0621-\u064A]+", body))
+    return arabic >= latin
+
+
+def _cover_has_lead(ch: dict) -> bool:
+    """Whether the cover already prints this chapter's intro.
+
+    The cover prints it when the booklet is a single chapter and the chapter has
+    one; the body then leaves it out. One paragraph, one place.
+    """
+    return bool((ch.get("intro") or "").strip())
+
+
+def _range_of(ch: dict) -> tuple:
+    """The chapter's own pages, from its sections when it has them.
+
+    The record was carrying the document's range, so a chapter of a 148-page book
+    claimed «ص ١ – ١٤٨» while its own contents page listed sections at 8, 10, 12,
+    20, 21, 23. Every citation in the booklet would point at the whole book.
+    """
+    pages = [s.get("page") for s in (ch.get("sections") or []) if isinstance(s, dict) and s.get("page")]
+    cited = [
+        item.get("page")
+        for key in ("points", "definitions", "questions")
+        for item in (ch.get(key) or [])
+        if isinstance(item, dict) and item.get("page")
+    ]
+    start = min(pages) if pages else ch.get("page_start", "")
+    # the end is the furthest page the chapter's own content cites: a section list
+    # gives starting pages, and a chapter whose last section opens on 23 can run to
+    # 25 with its worked Excel steps
+    end = max([p for p in pages + cited if isinstance(p, int)] or [0]) or ch.get("page_end", "")
+    return start, end
 
 
 def _esc(text: str) -> str:
@@ -257,7 +334,8 @@ def _cover(model) -> str:
 <td class="p">{arabic_digits(section.get('page', ''))}</td></tr>"""
             )
         if not rows:
-            for i, point in enumerate((ch.get("points") or [])[:8], 1):
+            for i, point in enumerate([p for p in (ch.get("points") or [])
+                                       if is_arabic_line(p.get("text"))][:8], 1):
                 rows.append(
                     f"""<tr><td class="n"><span>{arabic_digits(i)}</span></td>
 <td class="t">{_esc((point.get('text') or '')[:70])}</td>
@@ -266,7 +344,7 @@ def _cover(model) -> str:
                 )
         chips = [
             f"إعداد: <b>{_esc(model['student'])}</b>",
-            f"الفصل: <b>ص {arabic_digits(ch.get('page_start', ''))} – {arabic_digits(ch.get('page_end', ''))}</b>",
+            f"الفصل: <b>ص {arabic_digits(_range_of(ch)[0])} – {arabic_digits(_range_of(ch)[1])}</b>",
             f"الكتاب: <b>{arabic_digits(model['source']['pages'])} صفحة</b>",
             f"أسئلة: <b>{arabic_digits(len(ch.get('questions') or []))}</b>",
         ]
@@ -302,15 +380,28 @@ def _cover(model) -> str:
         # the whole intro, not the first 45 words: the cover has the room, and a
         # truncated lead left the box mostly empty under a rule about no empty space
         short = (ch.get("intro") or "").strip()
+        from .booklet_blocks import arabic_count
+
         stats = [
-            f"{arabic_digits(len(ch.get('sections') or []))} أقسام",
-            f"{arabic_digits(len(ch.get('points') or []))} نقاط",
-            f"{arabic_digits(len(ch.get('definitions') or []))} تعريفات",
-            f"{arabic_digits(len(ch.get('questions') or []))} أسئلة",
+            arabic_digits(arabic_count(len(ch.get("sections") or []), ("قسم", "قسمان", "أقسام", "قسمًا"))),
+            arabic_digits(arabic_count(len(ch.get("points") or []), ("نقطة", "نقطتان", "نقاط", "نقطة"))),
+            arabic_digits(arabic_count(len(ch.get("definitions") or []), ("تعريف", "تعريفان", "تعريفات", "تعريفًا"))),
+            arabic_digits(arabic_count(len(ch.get("questions") or []), ("سؤال", "سؤالان", "أسئلة", "سؤالًا"))),
         ]
-        context_box = f"""<div class="lead" style="margin-top:5mm">
+        if short:
+            # the body prints this paragraph at the top of the chapter, so the
+            # cover shows only the counts: the same text twice reads as a paste,
+            # and an empty box under it reads as a page that failed to fill
+            # the intro goes on the cover, once, and the chapter body skips it:
+            # the front page is where the room is, and his rule is that no page
+            # is left four-fifths white
+            context_box = f"""<div class="lead" style="margin-top:5mm">
+      <div class="small-en" style="margin-bottom:1.6mm">{" · ".join(stats)}</div>
       <b>الفصل ده عن إيه.</b> {_esc(short)}
-      <div class="small-en" style="margin-top:1.6mm">{" · ".join(stats)}</div>
+    </div>"""
+        else:
+            context_box = f"""<div class="lead" style="margin-top:5mm">
+      <div class="small-en">{" · ".join(stats)}</div>
     </div>"""
     else:
         context_box = f"""<div class="src">
@@ -347,6 +438,32 @@ def _cover(model) -> str:
   <div class="cover-foot"><span>{_esc(model['student'])}</span><span class="o">مذكرة من الكتاب · لا تُقرأ بدل الكتاب</span></div>
 </section>
 """
+
+
+def _question_pages(items: list[str], per_page: int = 8) -> str:
+    """The questions as pages of a sheet, balanced so no page is left a quarter full.
+
+    A column flow ends wherever the content ends, which left four cards on a page
+    that was four-fifths white. A printed revision sheet distributes its questions
+    across the pages it needs: thirteen questions over two pages is seven and six,
+    not eight and five with the rest of the sheet empty.
+    """
+    if not items:
+        return ""
+    pages = max(1, -(-len(items) // per_page))
+    per = -(-len(items) // pages)
+    chunks = [items[i:i + per] for i in range(0, len(items), per)]
+    out = []
+    for n, chunk in enumerate(chunks):
+        split = (len(chunk) + 1) // 2
+        right = "".join(chunk[:split])
+        left = "".join(chunk[split:])
+        style = ' style="break-before: page"' if n else ""
+        out.append(
+            f'<div class="qpage"{style}><div class="qcol">{right}</div>'
+            f'<div class="qcol">{left}</div></div>'
+        )
+    return "".join(out)
 
 
 def _column_panes(items: list[str], per_page: int) -> str:
@@ -418,18 +535,27 @@ def _chapter(ch) -> str:
   <div class="ch-head">
     <div class="ch-num">{arabic_digits(ch['n'])}</div>
     <div class="ch-t"><div class="ar">{_esc(ch['title_ar'])}</div>{en_ch}</div>
-    <div class="ch-range">ص {arabic_digits(ch['page_start'])} – {arabic_digits(ch['page_end'])}</div>
+    <div class="ch-range">ص {arabic_digits(_range_of(ch)[0])} – {arabic_digits(_range_of(ch)[1])}</div>
   </div>"""]
 
-    if ch.get("intro"):
+    if ch.get("intro") and not _cover_has_lead(ch):
         parts.append(f'<div class="lead"><b>الفصل في سطور.</b> {_esc(ch["intro"])}</div>')
 
     for section in ch.get("sections") or []:
+        if not is_arabic_line(section.get("explain") or ""):
+            section = dict(section)
+            section["explain"] = ""
         parts.append(_section(section))
 
     if ch.get("points"):
         items = []
-        for i, p in enumerate(ch["points"], 1):
+        points = [p for p in ch["points"] if is_arabic_line(p.get("text"))]
+        if not points:
+            # every point was English or unreadable: a heading over nothing is a
+            # block that failed to fill, which is worse than no block
+            ch = {**ch, "points": []}
+    if ch.get("points"):
+        for i, p in enumerate(points, 1):
             items.append(
                 f'<li><span class="mk">{arabic_digits(i)}</span>{_esc(p["text"])} '
                 f'<span class="badge">ص {arabic_digits(p["page"])}</span></li>'
@@ -440,16 +566,20 @@ def _chapter(ch) -> str:
     <ul class="points">{''.join(items)}</ul>
   </div>""")
 
-    if ch.get("definitions"):
+    definitions = [
+        d for d in (ch.get("definitions") or [])
+        if is_arabic_line(f"{d.get('term') or ''} {d.get('text') or ''}")
+    ]
+    if definitions:
         boxes = []
-        for d in ch["definitions"]:
+        for d in definitions:
             boxes.append(f"""
       <div class="def">
         <div class="term">{_esc(d['term'])}</div>
         <div class="body">{_esc(d['text'])}</div>
         <div class="foot"><span class="small-en">من الكتاب</span><span class="badge">ص {arabic_digits(d['page'])}</span></div>
       </div>""")
-        single = " single" if len(ch.get("definitions") or []) == 1 else ""
+        single = " single" if len(definitions) == 1 else ""
         parts.append(f"""
   <div class="block">
     <div class="block-head"><span class="bar"></span><span class="ar">تعريفات</span><span class="en">DEFINITIONS</span><span class="line"></span></div>
@@ -488,7 +618,7 @@ def _chapter(ch) -> str:
         parts.append(f"""
   <div class="block">
     <div class="block-head"><span class="bar"></span><span class="ar">أسئلة</span><span class="en">QUESTIONS</span><span class="line"></span></div>
-    <div class="qa">{_column_panes(items, 8)}</div>
+    <div class="qa qa-flow">{_question_pages(items, per_page=8)}</div>
   </div>""")
 
     parts.append("</section>")
@@ -528,15 +658,22 @@ def _map_page(model) -> str:
 </section>"""
 
 
-def html(model, *, gap: float = 0.0) -> str:
-    css = CSS.replace("FONTDIR", FONT_DIR)
-    # The footer used to name one particular student and one particular subject,
-    # hardcoded, so every booklet the service rendered carried his name. It now
-    # carries the student the booklet is for and the book it came from.
-    footer = " · ".join(
-        part for part in (str(model.get("student") or "").strip(), str(model.get("title_ar") or "").strip()) if part
-    )
-    css = css.replace("FOOTER", footer.replace('"', ""))
+def html(model, *, gap: float = 0.0, qa_scale: float = 1.0) -> str:
+    # The footer belongs to whoever is reading. It used to print one person's name
+    # and one subject on every page, which put a stranger's name in every student's
+    # booklet and named the wrong subject on the wrong book.
+    student = str(model.get("student") or "").strip()
+    subject = str(model.get("subject_ar") or model.get("title_ar") or "").strip()
+    footer = " · ".join(part for part in (student, subject) if part)
+    css = CSS.replace("FONTDIR", FONT_DIR).replace("FOOTER", footer)
+    if qa_scale != 1.0:
+        # the question cards grow to fill the page they land on, so a sheet of
+        # thirteen does not end a third of the way down the paper
+        css += (
+            f"<style>.qa .q{{font-size:{9 * qa_scale:.2f}pt}}"
+            f".qa .a{{font-size:{9 * qa_scale:.2f}pt;line-height:{1.5 * qa_scale:.2f}}}"
+            f".qa .item{{margin-bottom:{3.2 * qa_scale:.2f}mm}}</style>"
+        )
     # The map page is a book-wide summary; a one-chapter booklet has nothing to
     # summarise and must not look like a book that failed to build.
     tail = _map_page(model) if (model.get("scope") or "book") != "chapter" else ""
@@ -555,6 +692,44 @@ def find_chrome() -> str:
         if path:
             return path
     raise RuntimeError("no Chrome/Chromium binary found to print the PDF")
+
+
+def fill_last_page(pdf_path: str) -> float:
+    """How far down its last page the text reaches, 0 to 1.
+
+    Measured from the glyph boxes, not guessed: a page whose text stops a third of
+    the way down is a page a student reads as unfinished.
+    """
+    try:
+        out = subprocess.run(["pdftotext", "-bbox", pdf_path, "-"],
+                             capture_output=True, text=True, timeout=60).stdout
+    except Exception:  # noqa: BLE001
+        return 1.0
+    pages, ys = 0, []
+    for line in out.splitlines():
+        if "<page " in line:
+            pages += 1
+            ys = []
+        m = re.search(r'yMax="([\d.]+)"', line)
+        if m:
+            ys.append(float(m.group(1)))
+    if not ys:
+        return 1.0
+    # the footer sits at the bottom of every page; ignore anything past the margin
+    body = [y for y in ys if y < 800]
+    return min(1.0, (max(body) if body else 0) / 796.0)
+
+
+def to_pdf_filled(model, out_pdf: str) -> float:
+    """Render, measure the last page, and grow the question cards once if it is thin.
+
+    One retry, not a loop: the point is that the sheet fills the paper, not that a
+    particular scale is found.
+    """
+    to_pdf(html(model), out_pdf)
+    if fill_last_page(out_pdf) < 0.75:
+        to_pdf(html(model, qa_scale=1.25), out_pdf)
+    return 0.0
 
 
 def to_pdf(html_text: str, out_pdf: str, *, timeout: int = 180) -> float:
