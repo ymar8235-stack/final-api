@@ -430,3 +430,26 @@ def test_a_chapter_already_written_is_not_written_again(monkeypatch):
     assert calls["understand"] == 0 and calls["sections"] == 0
     assert [c["n"] for c in model["chapters"]] == [1]
     assert model["chapters"][0]["title_ar"] == "الأول"
+
+
+def test_a_rewrite_that_invents_a_number_never_costs_the_chapter(monkeypatch):
+    """The repair must not trade a long sentence for a dropped chapter."""
+    from final_engine import booklet_agent
+
+    long_form = written_chapter(sections=[{
+        "title": "تعريف المحاسبة", "page": 3,
+        "explanation": LONG_SENTENCES, "example": None, "table": None,
+    }])
+    # shorter sentences, but a figure the book does not carry
+    wrong = {"explanation": [
+        "المحاسبة بتسجل العمليات المالية. وقيمة الأصل 77777 دولار.",
+        "وبعد كده بتفسرها للي بياخد القرار.",
+    ]}
+    _stub_model(monkeypatch, first_chapter=long_form, fix_section=wrong)
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+    )
+    assert model["chapters"], "a bad rewrite must not drop the chapter"
+    assert model["verification"]["ok"]
+    assert model["chapters"][0]["sections"][0]["explanation"] == LONG_SENTENCES

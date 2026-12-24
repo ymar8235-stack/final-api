@@ -22,6 +22,7 @@ than shipped with a claim the book does not carry.
 from __future__ import annotations
 
 import contextvars
+import copy
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -418,6 +419,8 @@ def _repair_readability(
     `explanation` is replaced.
     """
     sections = chapter.get("sections") or []
+    before_chapter = copy.deepcopy(chapter)
+    before_blocking = {(f.get("code"), f.get("where")) for f in (report.get("blocking") or [])}
     warned = {
         str(f.get("where")): f
         for f in (report.get("warnings") or [])
@@ -460,6 +463,23 @@ def _repair_readability(
     report = verify.verify_chapter(
         chapter, pages_text=pages_map, source_pages=source_pages, brief=brief
     )
+    # A rewrite must never cost the chapter. If the new prose introduced a claim
+    # the book does not carry — a number that changed, a page that moved — the
+    # repair is thrown away and the chapter ships as it was written, with its long
+    # sentence. Trading a style defect for a dropped chapter is exactly the bug
+    # this whole path exists to fix.
+    new_blocking = {
+        (f.get("code"), f.get("where"))
+        for f in (report.get("blocking") or [])
+        if (f.get("code"), f.get("where")) not in before_blocking
+    }
+    if new_blocking:
+        reverted = verify.verify_chapter(
+            before_chapter, pages_text=pages_map, source_pages=source_pages, brief=brief
+        )
+        reverted["readability_fixed"] = 0
+        reverted["readability_reverted"] = sorted(new_blocking)[:5]
+        return before_chapter, reverted
     report["readability_fixed"] = fixed
     return chapter, report
 
