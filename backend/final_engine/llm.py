@@ -8,12 +8,23 @@ one shape they all speak:
 
     FINAL_LLM_MODELS           ordered chain: `provider:model,provider:model,...`
     FINAL_LLM_API_KEY_<PROV>   the key for one provider
+    FINAL_LLM_API_KEYS_<PROV>  several keys for one provider, comma separated: each
+                               one is its own daily bucket, so a second project is
+                               a second allowance and not a second deployment
     FINAL_LLM_API_KEY          the key for everything else
     FINAL_LLM_BASE_URL_<PROV>  the endpoint for one provider
     FINAL_LLM_BASE_URL         the endpoint, when the chain is one provider
     FINAL_LLM_PROVIDER         the provider of an entry written without a prefix
     FINAL_LLM_EXTRA            JSON object merged into every request body
     FINAL_LLM_MODEL_EXTRA      JSON object of per-model overrides, keyed by model
+    FINAL_LLM_DAILY_REQUESTS_<PROV>  the measured daily request allowance of one
+                               provider (from its own console, not a blog): the
+                               client stops before the last call instead of
+                               spending it on a 429
+    FINAL_LLM_DAILY_RESET_<PROV>     `utc`, `pacific`, `monthly` or `none` when the
+                               provider resets its daily allowance somewhere other
+                               than the default table below
+    FINAL_LLM_STATE_PATH       where the quota state is kept across restarts
 
 One client, one shape: OpenAI's chat-completions. Gemini, Cloudflare Workers AI,
 OpenRouter, Groq and a local server all speak it, so pointing the booklet at a
@@ -37,8 +48,21 @@ will happily ship a blank chapter.
 
 Neurons are money. Cloudflare bills the free allowance in neurons and reports
 what each call spent, so this module counts them as it goes and refuses to start
-work it cannot finish. The count lives in this process: a redeploy forgets it,
-and the provider's own 429 is the backstop when it does.
+work it cannot finish. The count lives in this process and in a small state file:
+a redeploy forgets it, and the provider's own 429 is the backstop when it does.
+
+**A free tier is a bucket, not a model.** The allowance that runs out belongs to
+whatever the provider scopes it to: one Cloudflare account shares its ten thousand
+neurons across every Cloudflare model, while Gemini, Groq and Cerebras count per
+project per model. So the chain retires a *bucket* - the thing that owns the
+quota - and every rung that shares that bucket goes quiet with it. Retiring a rung
+instead is what made one empty Cloudflare account cost fifty-two dead calls.
+
+The bucket also knows *when* it comes back, and the providers do not agree on
+that: Cloudflare resets at 00:00 UTC, Gemini resets at midnight Pacific (08:00
+UTC), and Cerebras replenishes continuously rather than resetting at all. A
+single "retry after midnight" would send Gemini back eight hours early and buy a
+second round of 429s, which is the bug this exists to end.
 
 With no usable entry, `configured()` is False and `complete()` raises
 LLMNotConfigured. Callers turn that into a sentence a student can act on, never
@@ -61,6 +85,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
@@ -68,6 +93,8 @@ DEFAULT_MODELS = {
     "openai": "gpt-4.1-mini",
     "openrouter": "google/gemini-2.5-flash",
     "groq": "llama-3.3-70b-versatile",
+    "cerebras": "gpt-oss-120b",
+    "mistral": "mistral-small-latest",
     "together": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
     "ollama": "qwen3:8b",
 }
@@ -75,14 +102,63 @@ DEFAULT_MODELS = {
 # The default base URL per provider, and every one of them is the same protocol.
 # Cloudflare's is per account, so it is built from the account id rather than
 # written here; FINAL_LLM_BASE_URL_CLOUDFLARE overrides it outright.
+#
+# Only endpoints that were read off the provider's own documentation are listed.
+# GitHub Models is deliberately absent: the service was retired on 30 July 2026
+# (docs.github.com/github-models), so a rung pointing at it would fail every call
+# and read like a broken prompt.
 DEFAULT_BASE = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",
     "openai": "https://api.openai.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
+    "cerebras": "https://api.cerebras.ai/v1",
+    "mistral": "https://api.mistral.ai/v1",
     "together": "https://api.together.xyz/v1",
+    "sambanova": "https://api.sambanova.ai/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
     "ollama": "http://127.0.0.1:11434/v1",
+}
+
+# What a provider's daily allowance belongs to. Cloudflare bills one account for
+# every model it serves, so its bucket is the account: both Cloudflare rungs go
+# quiet together. Gemini, Groq and Cerebras count per project per model, so one
+# spent model does not take the rest of that account with it.
+QUOTA_SCOPE = {
+    "cloudflare": "account",
+    "gemini": "model",
+    "groq": "model",
+    "cerebras": "model",
+    "mistral": "model",
+    "openrouter": "model",
+    "together": "model",
+    "openai": "model",
+    "sambanova": "model",
+    "nvidia": "model",
+    "ollama": "account",
+}
+
+# When a spent daily allowance comes back. Read off each provider's own
+# documentation; FINAL_LLM_DAILY_RESET_<PROV> overrides any of it without a
+# deploy, because a provider changing its reset hour must not need a code change.
+#   utc      midnight UTC (Cloudflare, Groq, OpenRouter)
+#   pacific  midnight Pacific, which is 08:00 UTC - Gemini's RPD reset
+#   monthly  the first of next month, UTC (a monthly allowance, not a daily one)
+#   none     no daily reset at all: a "daily" 429 there is really a continuous
+#            bucket, so it is retried in an hour instead of being written off
+RESET_DEFAULT = {
+    "cloudflare": "utc",
+    "gemini": "pacific",
+    "groq": "utc",
+    "openrouter": "utc",
+    "mistral": "monthly",
+    "cerebras": "none",
+    "openai": "monthly",
+    "together": "monthly",
+    "sambanova": "none",
+    "nvidia": "none",
+    "ollama": "none",
 }
 
 # What each model needs to answer at all, and what one chapter costs it.
@@ -151,25 +227,42 @@ class LLMError(RuntimeError):
 
 
 class LLMBudgetExhausted(LLMError):
-    """Today's free allowance is spent. Carries the student's sentence."""
+    """Every bucket is spent or retired. Carries the student's sentence.
+
+    `reset_at` is the moment the soonest bucket comes back, so a caller can tell
+    a student *when* rather than only *no*.
+    """
+
+    def __init__(self, message: str, *, reset_at: datetime | None = None,
+                 buckets: list[dict] | None = None):
+        super().__init__(message)
+        self.reset_at = reset_at
+        self.buckets = buckets or []
 
 
 class LLMHTTPError(LLMError):
     """A provider answered with a status. The status decides whether to retry.
 
-    429 and 5xx are the free tier being busy: try the next model. 400, 401 and
-    403 are this request or this key being wrong: trying the next model only
-    fails a second time and burns a day's quota doing it.
+    429 and 5xx are the free tier being busy: try the next model. 400 is this
+    request being wrong: every later model fails the same way. 401 and 403 are
+    this key being wrong, which is a dead rung and not a dead run when another
+    key or provider can still answer.
     """
 
     def __init__(self, message: str, *, status: int, provider_status: str = "",
-                 retry_same: bool = True):
+                 retry_same: bool = True, headers: dict | None = None,
+                 detail: str = ""):
         super().__init__(message)
         self.status = status
         self.provider_status = provider_status
         # An empty answer is the model, not the weather: asking the same model
         # again is a minute of the deadline spent to learn nothing.
         self.retry_same = retry_same
+        # Lower-cased response headers and the provider's own error body: the
+        # only two places a 429 says whether it is today's allowance or this
+        # minute's burst.
+        self.headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        self.detail = detail or ""
 
     @property
     def retryable(self) -> bool:
@@ -193,10 +286,23 @@ class ModelEntry:
     timeout_s: int = DEFAULT_TIMEOUT_S
     extra_body: dict = field(default_factory=dict)
     est_neurons: int = 0
+    # Which of the provider's keys this rung uses, from 1. It is in the label so
+    # an operator can tell two projects apart, and it is never the key itself:
+    # the label is stored in the job row and printed to the log.
+    key_index: int = 1
+    keys_for_provider: int = 1
 
     @property
     def label(self) -> str:
-        return f"{self.provider}:{self.model}" if self.provider else self.model
+        base = f"{self.provider}:{self.model}" if self.provider else self.model
+        return f"{base}#{self.key_index}" if self.keys_for_provider > 1 else base
+
+    @property
+    def bucket(self) -> str:
+        """The thing that owns the quota, not the thing that spends it."""
+        if QUOTA_SCOPE.get(self.provider, "model") == "account":
+            return f"{self.provider}/{self.key_index}"
+        return f"{self.provider}/{self.key_index}/{self.model}"
 
     @property
     def usable(self) -> bool:
@@ -236,6 +342,22 @@ def _base_for(provider: str, *, single: bool) -> str:
 
 def _key_for(provider: str) -> str:
     return _provider_env("FINAL_LLM_API_KEY", provider) or _env("FINAL_LLM_API_KEY")
+
+
+def _keys_for(provider: str) -> list[str]:
+    """Every key this provider can be called with, in the order given.
+
+    A second project is a second daily allowance, and on a free tier that is the
+    cheapest capacity there is: no new provider, no new model, no new code. The
+    single-key spelling keeps working, so nothing that is deployed today changes.
+    """
+    many = _provider_env("FINAL_LLM_API_KEYS", provider)
+    if many:
+        keys = [k.strip() for k in many.replace("\n", ",").split(",") if k.strip()]
+        if keys:
+            return keys
+    single = _key_for(provider)
+    return [single] if single else []
 
 
 def _raw_chain() -> list[str]:
@@ -280,7 +402,13 @@ def _model_extra() -> dict:
 
 
 def _entries() -> list[ModelEntry]:
-    """The chain, resolved: provider, endpoint, key and per-model knobs."""
+    """The chain, resolved: provider, endpoint, key and per-model knobs.
+
+    One chain entry with several keys expands into one rung per key, so a second
+    project is walked by the same loop that walks a second provider. The keys of
+    one model stay adjacent: a chapter should move to the same model under
+    another allowance before it moves to a weaker model.
+    """
     raw = _raw_chain()
     providers = {_split(r)[0] for r in raw}
     single = len(providers) <= 1
@@ -293,18 +421,22 @@ def _entries() -> list[ModelEntry]:
         # documentation calls the model by, and a silent miss costs a timeout and
         # a token cap
         profile.update(overrides.get(model) or overrides.get(f"{provider}:{model}") or {})
-        out.append(
-            ModelEntry(
-                provider=provider,
-                model=model,
-                base=_base_for(provider, single=single),
-                key=_key_for(provider),
-                max_tokens=int(profile.get("max_tokens") or 0),
-                timeout_s=int(profile.get("timeout_s") or DEFAULT_TIMEOUT_S),
-                extra_body=dict(profile.get("extra_body") or {}),
-                est_neurons=int(profile.get("est_neurons") or 0),
+        keys = _keys_for(provider) or ([""] if provider == "ollama" else [])
+        for index, key in enumerate(keys, start=1):
+            out.append(
+                ModelEntry(
+                    provider=provider,
+                    model=model,
+                    base=_base_for(provider, single=single),
+                    key=key,
+                    max_tokens=int(profile.get("max_tokens") or 0),
+                    timeout_s=int(profile.get("timeout_s") or DEFAULT_TIMEOUT_S),
+                    extra_body=dict(profile.get("extra_body") or {}),
+                    est_neurons=int(profile.get("est_neurons") or 0),
+                    key_index=index,
+                    keys_for_provider=len(keys),
+                )
             )
-        )
     return out
 
 
@@ -370,6 +502,10 @@ def validate_config() -> None:
         raise LLMNotConfigured(
             "no LLM provider configured: set FINAL_LLM_MODELS and the provider's key"
         )
+    # The capacity line at boot is the answer to "can this deployment carry a
+    # class today", printed where an operator will see it and not buried in a
+    # route nobody opens until something is already broken.
+    print(f"[llm] capacity: {describe_capacity()}", flush=True)
 
 
 def configured() -> bool:
@@ -434,16 +570,29 @@ def _add_neurons(count: int, *, model: str = "") -> None:
 
 
 def budget_guard() -> None:
-    """Refuse to start work the day's allowance cannot pay for.
+    """Refuse to start work nothing can pay for.
 
     Called before a chapter starts and before every call: a budget that only
-    refuses after the money is spent is a report, not a guard.
+    refuses after the money is spent is a report, not a guard. It refuses only
+    when *every* bucket is spent or retired - Cloudflare's neurons running out is
+    not a reason to stop a chapter Gemini can still write, which is exactly the
+    mistake a single-provider guard makes once a chain has two providers.
     """
-    if DAILY_NEURON_BUDGET <= 0:
+    entries = [e for e in _entries() if e.usable]
+    if not entries:
+        # nothing configured: the neuron count is the only allowance there is, and
+        # spending it all is still a reason not to start
+        if DAILY_NEURON_BUDGET > 0 and neurons_spent() >= _STOP_AT * DAILY_NEURON_BUDGET:
+            raise LLMBudgetExhausted(BUDGET_SPENT_AR)
         return
-    spent = neurons_spent()
-    if spent >= _STOP_AT * DAILY_NEURON_BUDGET:
-        raise LLMBudgetExhausted(BUDGET_SPENT_AR)
+    live = [e for e in entries if not _retired(e)]
+    if live:
+        return
+    raise LLMBudgetExhausted(
+        _exhausted_sentence(entries),
+        reset_at=_soonest_reset(entries),
+        buckets=_bucket_rows(entries),
+    )
 
 
 def reset_budget() -> None:
@@ -451,26 +600,36 @@ def reset_budget() -> None:
     with _SPENT_LOCK:
         _SPENT.clear()
         _WARNED.clear()
+    reset_quota_state()
+
+
+def _usage(data: dict) -> dict:
+    """Token counts as the provider reports them, in whichever spelling it uses."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return {}
+    def pick(*names) -> int:
+        for name in names:
+            value = usage.get(name)
+            if isinstance(value, (int, float)) and value >= 0:
+                return int(value)
+        return 0
+    prompt = pick("prompt_tokens", "input_tokens")
+    completion = pick("completion_tokens", "output_tokens")
+    if not (prompt or completion):
+        return {}
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": prompt + completion}
 
 
 # --------------------------------------------------------------------------
-# The daily wall. A 429 that says the free allowance for the day is gone is not
-# the weather: it is a fact about the account until midnight UTC. The chain used
-# to keep asking - 52 of one run's 68 calls were the same daily-quota 429, 26 to
-# each Cloudflare model - so four minutes of a five-minute job went on learning
-# what the first answer had already said.
-#
-# In memory, like the budget: a redeploy forgets it, and the provider's own 429 is
-# the backstop when it does.
+# The names the worker and the earlier tests call. The wall itself is modelled as
+# buckets further down (a bucket is the thing that owns an allowance: an account,
+# or a project and a model); these are thin, so nothing had to be renamed to get
+# the fix and a stale caller cannot quietly get the old behaviour back.
 # --------------------------------------------------------------------------
 
-_RETIRED: dict[str, float] = {}
-_RETIRED_LOCK = threading.Lock()
-
-# What "the day is gone" looks like, as opposed to "slow down". Cloudflare says
-# "used up your daily free allocation of 10,000 neurons"; Gemini names a
-# `...PerDay...` quota. A per-minute limit says "per minute" or "retry in 12s" and
-# keeps its place in the chain, because it is the one that recovers.
+# What "the day is gone" looks like, as opposed to "slow down".
 _DAILY_QUOTA = re.compile(
     r"daily free allocation|used up your daily|per[-_ ]?day|daily (quota|limit)|"
     r"quota[-_ ]?exceeded|neurons",
@@ -485,54 +644,40 @@ def is_daily_quota(exc: "LLMHTTPError") -> bool:
     return bool(_DAILY_QUOTA.search(f"{exc} {exc.provider_status or ''}"))
 
 
-def _retirement_key(entry: ModelEntry, exc: "LLMHTTPError") -> str:
-    """How far the wall reaches.
-
-    Cloudflare's allowance is per account - its message is about 10,000 neurons,
-    not about one model - so both of its models are finished for the day. Gemini's
-    free tier is metered per model, so only the model that said so steps out.
-    """
-    text = f"{exc} {exc.provider_status or ''}"
-    if re.search(r"neurons|daily free allocation", text, re.IGNORECASE):
-        return entry.provider
-    return entry.label
-
-
-def _next_reset() -> float:
-    """Midnight UTC, when the free allowance is renewed."""
-    now = datetime.now(timezone.utc)
-    return (now + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    ).timestamp()
-
-
 def retire(entry: ModelEntry, exc: "LLMHTTPError") -> str:
-    """Take a model, or its whole provider, out of the chain until the reset."""
-    key = _retirement_key(entry, exc)
-    with _RETIRED_LOCK:
-        _RETIRED[key] = _next_reset()
-    return key
+    """Retire what this failure retires, and name it.
+
+    Names the provider when the allowance belongs to the account (Cloudflare's
+    10,000 neurons) and the model when it belongs to the project and model
+    (Gemini, Groq, Cerebras), which is the same unit the bucket uses.
+    """
+    _on_failure(entry, exc)
+    return entry.provider if QUOTA_SCOPE.get(entry.provider) == "account" else entry.label
 
 
 def retired_until(key: str) -> float | None:
-    with _RETIRED_LOCK:
-        until = _RETIRED.get(key)
-        if until is None:
+    """When this bucket comes back, or None. `key` is a bucket id."""
+    _load_state()
+    with _BUCKET_LOCK:
+        state = _BUCKETS.get(key)
+        if state is None or state.retired_until <= time.time():
             return None
-        if time.time() >= until:
-            _RETIRED.pop(key, None)
-            return None
-        return until
+        return state.retired_until
 
 
 def is_retired(entry: ModelEntry) -> bool:
-    return retired_until(entry.provider) is not None or retired_until(entry.label) is not None
+    """Is the day gone for this entry? A short cooldown is not a day.
+
+    The distinction matters to callers that want to tell a student to come back
+    tomorrow: a 12-second burst limit must not read as an empty allowance.
+    """
+    until = retired_until(entry.bucket)
+    return until is not None and until - time.time() > _COOLDOWN_MAX
 
 
 def reset_retired() -> None:
     """For tests, and for an operator who knows the allowance was renewed."""
-    with _RETIRED_LOCK:
-        _RETIRED.clear()
+    reset_quota_state()
 
 
 def _neurons(data: dict) -> int:
@@ -545,6 +690,431 @@ def _neurons(data: dict) -> int:
         if isinstance(node, (int, float)) and node > 0:
             return int(node)
     return 0
+
+
+# --------------------------------------------------------------------------
+# The buckets. A free tier is an allowance attached to something - an account, a
+# project, a project-and-model - and that something is what runs out. Retiring a
+# rung instead of the bucket is how one empty Cloudflare account cost fifty-two
+# dead calls: both Cloudflare models stayed in the chain after the account was
+# spent, and every later call asked a door that was already shut.
+# --------------------------------------------------------------------------
+
+# What a booklet costs in calls, for turning a request allowance into a number of
+# booklets. Measured on a real 9-chapter booklet: 20-35 calls, extraction first.
+CALLS_PER_BOOKLET = 25
+
+# A retirement longer than this is "the day is gone"; anything shorter is a burst
+# cooling down. `is_retired()` answers the first question only, because it is the
+# one a student is told about.
+_COOLDOWN_MAX = 300
+
+
+@dataclass
+class _BucketState:
+    requests: int = 0
+    period: str = ""
+    retired_until: float = 0.0
+    reason: str = ""
+
+
+_BUCKETS: dict[str, _BucketState] = {}
+# Keys the provider refused, by `provider/index`: a rejected key is dead for every
+# model it is used with, and the quota buckets cannot express that because they
+# are scoped per model.
+_DEAD_KEYS: dict[str, float] = {}
+_BUCKET_LOCK = threading.RLock()
+_BUCKETS_LOADED = False
+
+
+def _state_path() -> str:
+    """Where the quota state is kept, when the deployment asks for it.
+
+    Unset means in memory only: one process, one worker, nothing to keep. Set it
+    and a restart inside the same container no longer forgets which buckets are
+    spent - which is the difference between a redeploy costing one 429 per bucket
+    and costing a full round of them.
+    """
+    return _env("FINAL_LLM_STATE_PATH")
+
+
+def _reset_rule(provider: str) -> str:
+    return (_provider_env("FINAL_LLM_DAILY_RESET", provider).lower()
+            or RESET_DEFAULT.get(provider, "none"))
+
+
+def _next_reset(provider: str, now: datetime | None = None) -> datetime:
+    """When this provider's daily allowance comes back.
+
+    The providers do not agree, and pretending they do is the bug: Cloudflare is
+    00:00 UTC, Gemini is midnight Pacific (08:00 UTC), and a provider with no
+    daily reset at all gets an hour rather than a promise about tomorrow.
+    """
+    now = now or datetime.now(timezone.utc)
+    rule = _reset_rule(provider)
+    if rule == "pacific":
+        local = now.astimezone(ZoneInfo("America/Los_Angeles"))
+        nxt = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return nxt.astimezone(timezone.utc)
+    if rule == "utc":
+        return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if rule == "monthly":
+        first = (now.replace(day=1) + timedelta(days=32)).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0)
+        return first
+    return now + timedelta(hours=1)
+
+
+def _period(provider: str, now: datetime | None = None) -> str:
+    """The name of the quota window we are in: it changes when the allowance does."""
+    now = now or datetime.now(timezone.utc)
+    rule = _reset_rule(provider)
+    if rule == "pacific":
+        return now.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+    if rule == "utc":
+        return now.date().isoformat()
+    if rule == "monthly":
+        return f"{now.year}-{now.month:02d}"
+    return now.strftime("%Y-%m-%dT%H")
+
+
+def _request_limit(entry: ModelEntry) -> int:
+    """The measured daily request allowance of this provider, when it is set.
+
+    Read off the provider's own console after signup and put in the environment:
+    the point is to stop one call short of the 429 instead of spending the last
+    call to learn what the console already said.
+    """
+    raw = _provider_env("FINAL_LLM_DAILY_REQUESTS", entry.provider)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _load_state() -> None:
+    global _BUCKETS_LOADED
+    if _BUCKETS_LOADED:
+        return
+    _BUCKETS_LOADED = True
+    path = _state_path()
+    if not path:
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return
+    for name, row in (raw.get("buckets") or {}).items():
+        if not isinstance(row, dict):
+            continue
+        try:
+            _BUCKETS[name] = _BucketState(
+                requests=int(row.get("requests") or 0),
+                period=str(row.get("period") or ""),
+                retired_until=float(row.get("retired_until") or 0.0),
+                reason=str(row.get("reason") or ""),
+            )
+        except (TypeError, ValueError):
+            continue
+    for name, stamp in (raw.get("dead_keys") or {}).items():
+        try:
+            _DEAD_KEYS[name] = float(stamp)
+        except (TypeError, ValueError):
+            continue
+
+
+def _save_state() -> None:
+    """Best effort: a read-only disk must not stop a chapter."""
+    path = _state_path()
+    if not path:
+        return
+    try:
+        with _BUCKET_LOCK:
+            payload = {
+                "saved_at": datetime.now(timezone.utc).isoformat(),
+                "buckets": {
+                    name: {
+                        "requests": state.requests,
+                        "period": state.period,
+                        "retired_until": state.retired_until,
+                        "reason": state.reason,
+                    }
+                    for name, state in _BUCKETS.items()
+                },
+                "dead_keys": dict(_DEAD_KEYS),
+            }
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def reset_quota_state() -> None:
+    """For tests, and for an operator who knows a bucket was raised."""
+    global _BUCKETS_LOADED
+    with _BUCKET_LOCK:
+        _BUCKETS.clear()
+        _DEAD_KEYS.clear()
+    _BUCKETS_LOADED = False
+    path = _state_path()
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _state_for(entry: ModelEntry) -> _BucketState:
+    _load_state()
+    with _BUCKET_LOCK:
+        state = _BUCKETS.setdefault(entry.bucket, _BucketState())
+        period = _period(entry.provider)
+        if state.period != period:
+            state.period = period
+            state.requests = 0
+            # a retirement belongs to the window it was set in; once the window
+            # has turned over the bucket is new again
+            if state.retired_until and state.retired_until <= time.time() + 60:
+                state.retired_until = 0.0
+                state.reason = ""
+        return state
+
+
+def _retire(entry: ModelEntry, until: datetime, reason: str) -> None:
+    state = _state_for(entry)
+    stamp = until.timestamp()
+    with _BUCKET_LOCK:
+        if stamp <= state.retired_until:
+            return
+        state.retired_until = stamp
+        state.reason = reason
+    _save_state()
+    _log(f"bucket {entry.bucket} retired until {until.astimezone(timezone.utc):%Y-%m-%dT%H:%MZ} "
+         f"({reason})")
+
+
+def _cool(entry: ModelEntry, seconds: float, reason: str) -> None:
+    state = _state_for(entry)
+    until = datetime.now(timezone.utc) + timedelta(seconds=max(5.0, seconds))
+    with _BUCKET_LOCK:
+        if until.timestamp() <= state.retired_until:
+            return
+        state.retired_until = until.timestamp()
+        state.reason = reason
+    _save_state()
+    _log(f"bucket {entry.bucket} cooling {int(seconds)}s ({reason})")
+
+
+def _count_request(entry: ModelEntry) -> None:
+    state = _state_for(entry)
+    with _BUCKET_LOCK:
+        state.requests += 1
+    _save_state()
+
+
+def _retire_key(entry: ModelEntry, reason: str) -> None:
+    name = f"{entry.provider}/{entry.key_index}"
+    until = _next_reset(entry.provider)
+    with _BUCKET_LOCK:
+        if until.timestamp() <= _DEAD_KEYS.get(name, 0.0):
+            return
+        _DEAD_KEYS[name] = until.timestamp()
+    _save_state()
+    _log(f"key {name} retired until {until.astimezone(timezone.utc):%Y-%m-%dT%H:%MZ} ({reason})")
+
+
+def _retired(entry: ModelEntry) -> bool:
+    """Is this bucket shut, and if it just shut, say why once."""
+    _load_state()
+    if _DEAD_KEYS.get(f"{entry.provider}/{entry.key_index}", 0.0) > time.time():
+        return True
+    if entry.provider == "cloudflare" and DAILY_NEURON_BUDGET > 0:
+        # neurons are this account's money, so they retire this bucket and no other
+        if neurons_spent() >= _STOP_AT * DAILY_NEURON_BUDGET:
+            return True
+    state = _state_for(entry)
+    if state.retired_until > time.time():
+        return True
+    limit = _request_limit(entry)
+    if limit and state.requests >= limit:
+        _retire(entry, _next_reset(entry.provider), f"configured limit {limit}")
+        return True
+    return False
+
+
+def _duration(raw: str) -> float | None:
+    """`2m59.56s`, `45s`, `1h2m` -> seconds. Groq and OpenRouter both use it."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    match = re.fullmatch(r"(?:\d+h)?(?:\d+m)?[\d.]+s", text)
+    if not match:
+        return None
+    total = 0.0
+    for value, unit in re.findall(r"([\d.]+)([hms])", text):
+        total += float(value) * {"h": 3600.0, "m": 60.0, "s": 1.0}[unit]
+    return total
+
+
+def _retry_after(headers: dict) -> float | None:
+    for name in ("retry-after", "x-ratelimit-reset", "x-ratelimit-reset-requests"):
+        raw = headers.get(name)
+        if not raw:
+            continue
+        if name == "x-ratelimit-reset":
+            # OpenRouter sends an epoch; milliseconds when it is that large
+            try:
+                stamp = float(raw)
+            except ValueError:
+                continue
+            if stamp > 1e11:
+                stamp /= 1000.0
+            return max(0.0, stamp - time.time())
+        seconds = _duration(raw)
+        if seconds is not None:
+            return seconds
+    return None
+
+
+# What a 429 says about itself. The words are the provider's own: Google's
+# `quotaId` ends in `PerDayPerProjectPerModel`, Groq and OpenRouter write
+# "per day", Cerebras writes "per minute". A 429 that says the day is spent is a
+# different fact from one that says this second is busy, and treating them alike
+# is what turns one empty account into fifty-two dead calls.
+_DAILY_MARKERS = (
+    "per day", "per-day", "perday", "daily", "rpd", "tpd", "requests per day",
+    "tokens per day", "free-models-per-day", "day limit", "days limit",
+)
+_SHORT_MARKERS = (
+    "per minute", "per-minute", "perminute", "rpm", "tpm", "per second",
+    "per-second", "rate limit", "too many requests", "burst", "tokens per minute",
+)
+
+
+def _classify(exc: LLMHTTPError) -> tuple[str, float]:
+    """('daily' | 'short', seconds to wait)."""
+    # the provider's own words: the body when we have it, and the message itself
+    # when the error was raised by hand or by a transport that kept no body
+    text = f"{exc.detail or exc} {exc.provider_status}".lower()
+    headers = exc.headers
+    retry = _retry_after(headers)
+    if headers.get("x-ratelimit-remaining-requests") == "0":
+        # Groq's header is always the day's request allowance
+        return "daily", 0.0
+    if any(marker in text for marker in _DAILY_MARKERS):
+        return "daily", 0.0
+    if retry is not None and retry > 900:
+        # asking us to come back in more than fifteen minutes is a day, whatever
+        # word it used
+        return "daily", 0.0
+    if retry is not None:
+        return "short", min(retry, 900.0)
+    return "short", 60.0
+
+
+def _on_failure(entry: ModelEntry, exc: LLMHTTPError) -> None:
+    """Record what this failure means for the bucket, not only for this call."""
+    text = f"{exc.detail} {exc.provider_status}".lower()
+    if exc.status == 429 or exc.status == 402 or (exc.status == 403 and "quota" in text):
+        kind, wait = _classify(exc)
+        reason = f"{exc.status} {exc.provider_status or ('daily quota' if kind == 'daily' else 'rate limit')}"
+        if kind == "daily":
+            _retire(entry, _next_reset(entry.provider), reason)
+        else:
+            _cool(entry, wait, reason)
+    elif exc.status in (401, 403):
+        # A key the provider will not accept is dead for every model it is used
+        # with, so it retires the key and not just this model's bucket. It must
+        # not read as a dead run when another key or provider can still answer.
+        _retire_key(entry, f"{exc.status} key rejected")
+
+
+def _soonest_reset(entries: list[ModelEntry]) -> datetime | None:
+    stamps = [_state_for(e).retired_until for e in entries]
+    future = [s for s in stamps if s > time.time()]
+    if not future:
+        return None
+    return datetime.fromtimestamp(min(future), tz=timezone.utc)
+
+
+def _bucket_rows(entries: list[ModelEntry]) -> list[dict]:
+    seen: dict[str, dict] = {}
+    for entry in entries:
+        state = _state_for(entry)
+        row = seen.get(entry.bucket)
+        if row is None:
+            seen[entry.bucket] = {
+                "bucket": entry.bucket,
+                "provider": entry.provider,
+                "models": [entry.model],
+                "keys": entry.keys_for_provider,
+                "requests": state.requests,
+                "limit": _request_limit(entry),
+                "retired_until": (datetime.fromtimestamp(state.retired_until, tz=timezone.utc).isoformat()
+                                  if state.retired_until > time.time() else None),
+                "reason": state.reason,
+            }
+        elif entry.model not in row["models"]:
+            row["models"].append(entry.model)
+    return list(seen.values())
+
+
+def capacity(calls_per_booklet: int = CALLS_PER_BOOKLET) -> dict:
+    """What is left today, in calls and in booklets.
+
+    Only the buckets whose allowance was recorded in the environment can be
+    counted: a provider whose limit nobody wrote down is listed as unknown rather
+    than guessed at, because a made-up number here becomes a promise to a student.
+    """
+    entries = [e for e in _entries() if e.usable]
+    rows = _bucket_rows(entries)
+    calls_left = 0
+    unknown = 0
+    for row in rows:
+        if row["retired_until"]:
+            continue
+        if row["limit"]:
+            calls_left += max(0, row["limit"] - row["requests"])
+        else:
+            unknown += 1
+    return {
+        "buckets": rows,
+        "calls_left_known": calls_left,
+        "buckets_without_limit": unknown,
+        "calls_per_booklet": calls_per_booklet,
+        "booklets_left_known": round(calls_left / max(1, calls_per_booklet), 1),
+        "reset_at": (_soonest_reset(entries).isoformat() if _soonest_reset(entries) else None),
+    }
+
+
+def describe_capacity() -> str:
+    report = capacity()
+    parts = []
+    for row in report["buckets"]:
+        limit = row["limit"] or "?"
+        state = f"retired->{row['retired_until'][11:16]}Z" if row["retired_until"] else "live"
+        parts.append(f"{row['bucket']}[{row['requests']}/{limit} {state}]")
+    return (f"{' '.join(parts) or 'no buckets'} | known calls left {report['calls_left_known']} "
+            f"= {report['booklets_left_known']} booklets; {report['buckets_without_limit']} "
+            f"bucket(s) with no recorded limit")
+
+
+def _exhausted_sentence(entries: list[ModelEntry]) -> str:
+    reset = _soonest_reset(entries)
+    if reset is None:
+        return BUDGET_SPENT_AR
+    minutes = int((reset - datetime.now(timezone.utc)).total_seconds() // 60)
+    if minutes <= 360:
+        return ("المزوّدين المجانيين مشغولين دلوقتي، والمذكرة تقدر تبدأ تاني بعد "
+                f"{max(1, minutes)} دقيقة.")
+    return f"{BUDGET_SPENT_AR} (الاستخدام المجاني بيرجع {reset:%H:%M} UTC)"
 
 
 # Per context, not per process. A module global is shared by every job in the
@@ -607,7 +1177,14 @@ def _log(line: str) -> None:
     print(f"[llm] {line}", flush=True)
 
 
-def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
+def _post(url: str, payload: dict, headers: dict, timeout: int) -> tuple[dict, dict]:
+    """The answer and its response headers.
+
+    The headers are not decoration: `x-ratelimit-remaining-requests: 0` is a
+    provider telling us the day is spent *before* the 429 arrives, and
+    `retry-after` is how long a burst lasts. Throwing them away is how a chain
+    ends up learning the same fact fifty-two times.
+    """
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=body, method="POST")
     request.add_header("content-type", "application/json")
@@ -615,13 +1192,15 @@ def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
         request.add_header(name, value)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+            return json.loads(response.read().decode("utf-8")), dict(response.headers or {})
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:800]
         raise LLMHTTPError(
             f"{exc.code} from provider: {detail}",
             status=exc.code,
             provider_status=_provider_status(detail),
+            headers=dict(exc.headers or {}),
+            detail=detail,
         ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise LLMHTTPError(f"provider unreachable: {exc}", status=0) from exc
@@ -658,7 +1237,8 @@ def _answer_text(data: dict, entry: ModelEntry) -> tuple[str, str | None]:
 
 
 def _call(entry: ModelEntry, system: str, messages: list[dict], *, json_mode: bool,
-          temperature: float, max_tokens: int, timeout: int) -> tuple[str, str | None]:
+          temperature: float, max_tokens: int, timeout: int
+          ) -> tuple[str, str | None, dict]:
     url = f"{entry.base.rstrip('/')}/chat/completions"
     payload: dict = {
         "model": entry.model,
@@ -675,14 +1255,23 @@ def _call(entry: ModelEntry, system: str, messages: list[dict], *, json_mode: bo
     payload.update(entry.extra_body)
     headers = {"authorization": f"Bearer {entry.key}"} if entry.key else {}
     started = time.time()
-    data = _post(url, payload, headers, timeout)
+    _count_request(entry)
+    data, response_headers = _post(url, payload, headers, timeout)
+    # the provider sometimes says the day is done in a header before it says it
+    # in a 429: believe it the first time
+    if str(response_headers.get("x-ratelimit-remaining-requests") or "").strip() == "0":
+        _retire(entry, _next_reset(entry.provider), "0 requests left today (header)")
     choices = data.get("choices") or [{}]
     finish = (choices[0] or {}).get("finish_reason")
     _log(f"model={entry.label} finish_reason={finish} max_tokens={payload['max_tokens']} "
          f"elapsed_call={time.time() - started:.1f}s socket_timeout={timeout}s")
     spent = _neurons(data) or (entry.est_neurons if entry.provider == "cloudflare" else 0)
     _add_neurons(spent, model=entry.label)
-    return _answer_text(data, entry)
+    # What the provider says the call cost in tokens, not what we guessed it
+    # would cost. This is the number that decides whether a class fits in a free
+    # tier, and it belongs in the job's call log where it can be read later
+    # instead of in a dashboard nobody opened.
+    return _answer_text(data, entry) + (_usage(data),)
 
 
 JSON_REPAIR_PROMPT = (
@@ -736,22 +1325,28 @@ def complete(
             "no LLM provider configured: set FINAL_LLM_MODELS and the provider's key"
         )
     budget_guard()
-    # A model that told us its day is over does not get asked again: the chain is
-    # re-read on every call, and the answer cannot have changed since.
-    retired = [e.label for e in entries if is_retired(e)]
-    if retired:
-        _log(f"skipping models whose daily quota is spent: {', '.join(retired)}")
-    entries = [e for e in entries if not is_retired(e)]
-    if not entries:
-        raise LLMBudgetExhausted(BUDGET_SPENT_AR)
+    # A bucket that told us its day is over - or that is cooling after a burst -
+    # is not asked again: the chain is re-read on every call, and the answer
+    # cannot have changed since.
+    spent = [e.label for e in entries if _retired(e)]
+    if spent:
+        _log(f"skipping buckets that are spent or cooling: {', '.join(spent)}")
+    if not any(not _retired(e) for e in entries):
+        raise LLMBudgetExhausted(
+            _exhausted_sentence(entries),
+            reset_at=_soonest_reset(entries),
+            buckets=_bucket_rows(entries),
+        )
     messages = [{"role": "user", "content": prompt}]
     attempts: list[str] = []
     last: Exception | None = None
     for entry in entries:
-        if is_retired(entry):
-            # a model retired by an earlier rung of this same loop: the account's
-            # allowance does not come back inside one chapter
-            attempts.append(f"{entry.label} daily quota spent")
+        if _retired(entry):
+            # The whole point: a bucket that said the day is spent is not asked
+            # again. Before this, an empty Cloudflare account cost fifty-two
+            # dead calls in one chapter, each one a socket round trip.
+            if f"{entry.label} retired" not in attempts:
+                attempts.append(f"{entry.label} retired")
             continue
         msgs = list(messages)
         repairs_left = 1 if parse is not None else 0
@@ -785,10 +1380,10 @@ def complete(
                 )
                 started = time.time()
                 try:
-                    answer, finish = future.result(timeout=per_call + 5)
+                    answer, finish, usage = future.result(timeout=per_call + 5)
                     _record(model=entry.label, attempt=attempt + 1, per_call=per_call,
                             result="ok", elapsed=round(time.time() - started, 1),
-                            finish_reason=finish, neurons=neurons_spent())
+                            finish_reason=finish, neurons=neurons_spent(), **usage)
                     _log(f"model={entry.label} attempt={attempt + 1} timeout={per_call}s "
                          f"result=ok elapsed={time.time() - started:.1f}s "
                          f"neurons={neurons_spent()}")
@@ -838,16 +1433,6 @@ def complete(
                 raise
             except LLMHTTPError as exc:
                 last = exc
-                if is_daily_quota(exc):
-                    # Not the weather: no retry, no backoff, straight to the next
-                    # model, and this one is out until the allowance resets.
-                    key = retire(entry, exc)
-                    _record(model=entry.label, attempt=attempt + 1, per_call=per_call,
-                            result="quota", status=exc.status, error=str(exc)[:300])
-                    _log(f"model={entry.label} daily quota spent: retiring {key} "
-                         f"until 00:00 UTC")
-                    attempts.append(f"{entry.label} daily quota spent")
-                    break
                 # the reason travels with the model name into the job row: a
                 # bare "0" tells an operator nothing about what went wrong
                 reason = "empty answer" if not exc.retry_same else exc.provider_status
@@ -859,6 +1444,33 @@ def complete(
                         error=str(exc)[:300])
                 if label not in attempts:
                     attempts.append(label)
+                _on_failure(entry, exc)
+                if exc.status in (400, 404, 422):
+                    # this request or this model id is wrong: every later rung
+                    # fails the same way, so the chain stops here
+                    raise LLMHTTPError(
+                        "؛ ".join(attempts) + f" | {exc}",
+                        status=exc.status,
+                        provider_status=exc.provider_status,
+                    ) from exc
+                if exc.status in (401, 403):
+                    # a dead key is a dead key for every model it serves, not a
+                    # dead run - but only if another key or provider is still open
+                    if not any(
+                        not _retired(e) for e in entries
+                        if (e.provider, e.key_index) != (entry.provider, entry.key_index)
+                    ):
+                        raise LLMHTTPError(
+                            "؛ ".join(attempts) + f" | {exc}",
+                            status=exc.status,
+                            provider_status=exc.provider_status,
+                        ) from exc
+                    break
+                if _retired(entry):
+                    # the bucket behind this rung is gone for the day, or cooling:
+                    # asking it again inside the same chapter is the fifty-two
+                    # dead calls this exists to stop
+                    break
                 if not exc.retryable:
                     raise LLMHTTPError(
                         "؛ ".join(attempts) + f" | {exc}",
@@ -876,6 +1488,15 @@ def complete(
                 if attempt < retries:
                     _sleep_within_deadline(2 * (attempt + 1))
             attempt += 1
+    # Nothing answered. If the reason is that every bucket is spent, the caller
+    # gets the student's sentence and the hour it comes back, not a list of
+    # provider errors: the two need different words and different handling.
+    if not any(not _retired(e) for e in entries):
+        raise LLMBudgetExhausted(
+            _exhausted_sentence(entries),
+            reset_at=_soonest_reset(entries),
+            buckets=_bucket_rows(entries),
+        ) from last
     spent = _DEADLINE_SECONDS.get()
     used = f"{spent}s" if spent else "no deadline"
     raise LLMError(f"every model in the chain failed ({used}): " + "؛ ".join(attempts)) from last

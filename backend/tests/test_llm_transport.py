@@ -294,7 +294,7 @@ def test_an_empty_answer_falls_through_to_the_next_model(monkeypatch, stub_facto
 
     def post(url, payload, headers, timeout):
         if "blank" in json.dumps(payload):
-            return {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+            return {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}, {}
         return original_post(alive.url + "/chat/completions", payload, headers, timeout)
 
     monkeypatch.setattr(llm, "_post", post)
@@ -318,8 +318,8 @@ def test_one_repair_saves_the_same_model(monkeypatch, stub_factory):
     def post(url, payload, headers, timeout):
         sent.append(payload)
         if len(sent) == 1:
-            return {"choices": [{"message": {"content": '{"thesis": "أ", }'}}]}
-        return {"choices": [{"message": {"content": '{"thesis": "أ"}'}}]}
+            return {"choices": [{"message": {"content": '{"thesis": "أ", }'}}]}, {}
+        return {"choices": [{"message": {"content": '{"thesis": "أ"}'}}]}, {}
 
     monkeypatch.setattr(llm, "_post", post)
     got, model = llm.complete_json_with_model("اكتب", retries=0)
@@ -339,9 +339,9 @@ def test_the_failure_names_the_json_error_and_what_the_model_wrote(monkeypatch, 
     broken = '{"thesis": "أ",\n "sections": [ {oops} ] }'
     monkeypatch.setattr(
         llm, "_post",
-        lambda url, payload, headers, timeout: {
+        lambda url, payload, headers, timeout: ({
             "choices": [{"message": {"content": broken}}]
-        },
+        }, {}),
     )
     with pytest.raises(llm.LLMError) as caught:
         llm.complete_json("اكتب", retries=0)
@@ -362,9 +362,9 @@ def test_an_empty_answer_is_never_returned_to_the_caller(monkeypatch, stub_facto
 
     monkeypatch.setattr(
         llm, "_post",
-        lambda url, payload, headers, timeout: {
+        lambda url, payload, headers, timeout: ({
             "choices": [{"message": {"content": "   "}, "finish_reason": "length"}]
-        },
+        }, {}),
     )
     with pytest.raises(llm.LLMError) as caught:
         llm.complete_json("اكتب", retries=1)
@@ -445,9 +445,9 @@ def test_neurons_are_counted_from_what_the_provider_reports(monkeypatch, stub_fa
     original_post = llm._post
 
     def post(url, payload, headers, timeout):
-        data = original_post(url, payload, headers, timeout)
+        data, response_headers = original_post(url, payload, headers, timeout)
         data["usage"] = {"neurons": 410}
-        return data
+        return data, response_headers
 
     monkeypatch.setattr(llm, "_post", post)
     llm.complete_json("اكتب", retries=0)
@@ -469,7 +469,7 @@ def test_an_unparseable_answer_falls_through_to_the_next_model(monkeypatch, stub
 
     def post(url, payload, headers, timeout):
         if "talker" in json.dumps(payload):
-            return {"choices": [{"message": {"content": "هذا شرح طويل بلا أي JSON"}}]}
+            return {"choices": [{"message": {"content": "هذا شرح طويل بلا أي JSON"}}]}, {}
         return original_post(alive.url + "/chat/completions", payload, headers, timeout)
 
     monkeypatch.setattr(llm, "_post", post)

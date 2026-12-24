@@ -54,7 +54,7 @@ def test_a_daily_quota_429_retires_the_provider_for_the_rest_of_the_day(monkeypa
         return {
             "choices": [{"message": {"content": json.dumps({"ok": 1})}, "finish_reason": "stop"}],
             "usage": {},
-        }
+        }, {}
 
     monkeypatch.setattr(llm, "_post", post)
     assert llm.complete_json("اكتب", retries=1) == {"ok": 1}
