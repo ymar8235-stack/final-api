@@ -136,11 +136,39 @@ def request(
     # UPDATE this table by design, so the requeue happens on the privileged
     # session and the caller's session only reads the result back.
     if params:
-        job.params = params
-        db.commit()
+        _set_params_privileged(job.id, params)
     _requeue_privileged(job.id)
     db.refresh(job)
     return job, True
+
+
+def _set_params_privileged(job_id: uuid.UUID, params: dict) -> None:
+    """Store the caller's options on the privileged session.
+
+    The student role cannot UPDATE this table by design, and writing `params`
+    through the caller's session raised a permission error that reached the
+    router as an exception - where a second defect turned it into a bare 500.
+    Options are ours to write, like the requeue, after the router has proved the
+    document belongs to the caller.
+    """
+    import json
+
+    from sqlalchemy import text as sql_text
+
+    from app.core.db import _session_factory
+
+    session = _session_factory()()
+    try:
+        session.execute(
+            sql_text(
+                "UPDATE booklet_jobs SET params = CAST(:params AS jsonb), "
+                "updated_at = now() WHERE id = :id"
+            ),
+            {"params": json.dumps(params), "id": job_id},
+        )
+        session.commit()
+    finally:
+        session.close()
 
 
 def _requeue_privileged(job_id: uuid.UUID) -> None:

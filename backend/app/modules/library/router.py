@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.access import door
 from app.api.deps import student_db
 from app.core.config import get_settings
-from app.core.errors import Conflict, NotFound, ValidationFailed
+from app.core.errors import Conflict, NotFound, Unavailable, ValidationFailed
 from app.jobs.intake import intake_blob
 from app.modules.library import booklet_service, quality, render, storage
 from app.modules.library.models import BookletJob, ContentJob, Document, DocumentBlob
