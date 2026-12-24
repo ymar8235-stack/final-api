@@ -667,25 +667,20 @@ def _build(job_id: uuid.UUID) -> None:
             if plan.chapter_n is not None:
                 printable = {**model, "scope": "chapter"}
             if printable.get("writer") == "extraction_first":
-                # The block writer produces topics and typed blocks, not prose
-                # sections, so it renders through its own document builder. Two
-                # renderers for two writers is the point of the flag: a booklet
-                # says which one made it, and a comparison run has to print what
-                # that writer actually produced.
-                from final_engine import booklet_blocks, booklet_render_blocks
+                # One renderer. The block writer's chapters are adapted into the
+                # shape the prose renderer reads, so the layout, the citation
+                # rule, the footer and the fill balancing are the same code for
+                # both writers: two renderers meant fixing every defect twice.
+                from final_engine import booklet_blocks
 
-                rendered = booklet_render_blocks.to_pdf(
-                    booklet_blocks.document(
-                        title_ar=plan.title,
-                        eyebrow="مذكرة مراجعة",
-                        subtitle=plan.student or "",
-                        parts=[booklet_blocks.part("الفصول", printable.get("chapters") or [])],
-                        footer_title=plan.title,
-                    ),
-                    pdf_path,
-                )
-            else:
-                rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
+                printable = {
+                    **printable,
+                    "chapters": [
+                        booklet_blocks.to_prose_chapter(c)
+                        for c in (printable.get("chapters") or [])
+                    ],
+                }
+            rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
             data = open(pdf_path, "rb").read()
     except RuntimeError as exc:
         if "no Chrome" in str(exc) or "weasyprint is not installed" in str(exc):

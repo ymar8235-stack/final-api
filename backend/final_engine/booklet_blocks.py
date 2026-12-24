@@ -256,6 +256,91 @@ def from_chapter(ch: dict) -> dict:
     )
 
 
+def to_prose_chapter(chapter: dict) -> dict:
+    """A block chapter in the shape the one renderer reads.
+
+    There were two renderers, and every defect fixed in the prose one came back
+    in the block one: cards overflowing the content box, a citation printed on
+    every line instead of once per paragraph, a footer numbering the last page
+    zero, a page half empty. Two renderers means fixing the same six defects
+    twice, and the second time in front of a student.
+
+    So the block writer keeps its own shape - topics with typed blocks, because
+    that is how extraction and the model divide the work - and this adapts it at
+    the boundary into the chapter the prose renderer already knows: sections with
+    an explanation, definitions, points, one table, and questions.
+    """
+    sections: list[dict] = []
+    definitions: list[dict] = []
+    points: list[dict] = []
+    for topic in chapter.get("topics") or []:
+        explanation: list[str] = []
+        table = None
+        page = None
+        for blk in topic.get("blocks") or []:
+            kind = blk.get("type")
+            page = page or blk.get("page")
+            if kind == "para":
+                explanation.extend(str(p).strip() for p in (blk.get("paragraphs") or []) if str(p).strip())
+            elif kind == "note":
+                text = str(blk.get("text") or "").strip()
+                if text:
+                    explanation.append(text)
+            elif kind == "list":
+                items = [str(i).strip() for i in (blk.get("items") or []) if str(i).strip()]
+                explanation.extend(items)
+                points.extend({"text": i, "page": blk.get("page")} for i in items)
+            elif kind == "defs":
+                for item in blk.get("items") or []:
+                    term = str(item.get("term") or "").strip()
+                    text = str(item.get("text") or "").strip()
+                    if term and text:
+                        definitions.append({"term": term, "text": text, "page": blk.get("page")})
+                        explanation.append(f"{term}: {text}")
+            elif kind == "table" and table is None:
+                table = {
+                    "caption": str(blk.get("caption") or topic.get("title") or ""),
+                    "header": [str(c) for c in (blk.get("header") or [])],
+                    "rows": [[str(c) for c in row] for row in (blk.get("rows") or [])],
+                    "page": blk.get("page"),
+                }
+        if not explanation and not table:
+            continue
+        sections.append(
+            {
+                "title": topic.get("title") or "",
+                "page": page,
+                "explanation": explanation,
+                "example": None,
+                "table": table,
+            }
+        )
+    questions = [
+        {
+            "n": q.get("n"),
+            "kind": q.get("kind") or "short",
+            "q": q.get("stem") or q.get("q") or "",
+            "options": list(q.get("options") or []),
+            "a": q.get("answer") or q.get("a") or "",
+            "page": q.get("page"),
+        }
+        for q in chapter.get("questions") or []
+    ]
+    return {
+        "n": chapter.get("n"),
+        "title_ar": chapter.get("title_ar") or "",
+        "title_en": chapter.get("title_en") or "",
+        "page_start": chapter.get("page_start"),
+        "page_end": chapter.get("page_end"),
+        "intro": "",
+        "sections": sections,
+        "points": points,
+        "definitions": definitions,
+        "questions": questions,
+        "answer_key": chapter.get("answer_key") or "",
+    }
+
+
 def arabic_count(n: int, forms: tuple[str, str, str, str]) -> str:
     """A count the way Arabic counts: singular, dual, plural, then the accusative.
 
