@@ -103,32 +103,126 @@ def test_the_library_row_says_what_is_ready():
 
 
 def test_a_whole_book_with_no_chapters_reads_zero_and_true():
-    """The transient state while a book job runs: the PDF exists, no chapter yet."""
+    """The transient state while a book job runs: the PDF exists, no chapter yet.
+
+    A row is (document, chapter, status, code, pages, updated_at, planned,
+    budget, chapters written into result) because the statement behind it serves
+    a whole shelf in one query.
+    """
     from app.modules.library import booklet_service
+
+    document_id = uuid.uuid4()
 
     class FakeResult:
         def all(self):
-            return [(None, 1)]
+            return [(document_id, None, "done", None, 40, None, None, None, 0)]
 
     class FakeDB:
         def execute(self, query):
             return FakeResult()
 
-    assert booklet_service.ready_for(FakeDB(), uuid.uuid4()) == (0, True)
+    assert booklet_service.ready_for(FakeDB(), document_id) == (0, True)
 
 
 def test_chapters_are_counted_and_the_book_flag_is_separate():
     from app.modules.library import booklet_service
 
+    document_id = uuid.uuid4()
+
     class FakeResult:
         def all(self):
-            return [(1, 1), (2, 1), (None, 1)]
+            return [
+                (document_id, 1, "done", None, 2, None, None, None, 0),
+                (document_id, 2, "done", None, 2, None, None, None, 0),
+                (document_id, None, "done", None, 40, None, None, None, 0),
+            ]
 
     class FakeDB:
         def execute(self, query):
             return FakeResult()
 
-    assert booklet_service.ready_for(FakeDB(), uuid.uuid4()) == (2, True)
+    assert booklet_service.ready_for(FakeDB(), document_id) == (2, True)
+
+
+def test_a_shelf_of_books_gets_its_own_numbers_back():
+    """Two documents in one query: neither inherits the other's chapters."""
+    from app.modules.library import booklet_service
+
+    first, second = uuid.uuid4(), uuid.uuid4()
+
+    class FakeResult:
+        def all(self):
+            return [
+                (first, 1, "done", None, 2, None, None, None, 0),
+                (first, 2, "done", None, 2, None, None, None, 0),
+                (second, None, "done", None, 30, None, None, None, 0),
+            ]
+
+    class FakeDB:
+        def execute(self, query):
+            return FakeResult()
+
+    got = booklet_service.ready_for_many(FakeDB(), [first, second])
+    assert got[first] == (2, False)
+    assert got[second] == (0, True)
+
+
+def test_a_chapter_that_failed_says_why():
+    """The code travels with the chapter, so the app can decide what to offer."""
+    from app.modules.library import booklet_service
+
+    document_id = uuid.uuid4()
+
+    class FakeResult:
+        def all(self):
+            return [
+                (document_id, 1, "done", None, 2, None, None, None, 0),
+                (document_id, 2, "failed", "quota", None, None, None, None, 0),
+                # the plan and the budget live on the whole-book row, once
+                (document_id, None, "running", None, None, None, 9, 4, 0),
+            ]
+
+    class FakeDB:
+        def execute(self, query):
+            return FakeResult()
+
+    progress = booklet_service.shelf_progress(FakeDB(), [document_id])[document_id]
+    assert progress.chapters_ready == 1
+    assert [c["status"] for c in progress.chapters] == ["done", "failed"]
+    assert progress.chapters[1]["code"] == "quota"
+    assert progress.chapters_planned == 9
+    assert progress.page_budget == 4
+    # Only a spent quota is safe for the phone to retry on its own.
+    assert progress.chapters[1]["retryable"] is True
+    assert progress.chapters[0]["retryable"] is False
+
+
+def test_only_a_spent_quota_is_marked_safe_to_retry():
+    """The four codes are four different next actions, and only one is a retry.
+
+    `no_text` needs a better upload, `blocked` is usually our bug, `model` needs a
+    different strategy. Marking any of those retryable would have the app spend a
+    student's quota on an outcome that cannot change.
+    """
+    from app.modules.library import booklet_service
+
+    document_id = uuid.uuid4()
+    codes = ["no_text", "blocked", "model", "quota"]
+
+    class FakeResult:
+        def all(self):
+            return [
+                (document_id, n + 1, "failed", code, None, None, None, None, 0)
+                for n, code in enumerate(codes)
+            ]
+
+    class FakeDB:
+        def execute(self, query):
+            return FakeResult()
+
+    progress = booklet_service.shelf_progress(FakeDB(), [document_id])[document_id]
+    retryable = {c["code"]: c["retryable"] for c in progress.chapters}
+    assert retryable == {"no_text": False, "blocked": False, "model": False, "quota": True}
 
 
 def test_a_job_orphaned_by_a_restart_becomes_retryable():

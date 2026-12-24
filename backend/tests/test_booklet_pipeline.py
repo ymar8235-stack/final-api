@@ -384,7 +384,11 @@ def test_a_long_sentence_is_rewritten_and_the_chapter_ships(monkeypatch):
     assert calls["fix_section"] >= 1
     assert model["chapters"], "a long sentence must never cost the chapter"
     assert model["verification"]["ok"]
-    assert model["verification"]["warnings"] == 0
+    # the long sentence is gone; a stub that answers every rewrite with one short
+    # sentence keeps the shape warning, which is that rule working
+    assert not [
+        i for i in model["verification"]["items"] if "متوسط الجملة" in str(i.get("detail"))
+    ]
     assert model["chapters"][0]["sections"][0]["explanation"] == short["explanation"]
 
 

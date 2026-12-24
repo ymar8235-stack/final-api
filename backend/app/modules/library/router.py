@@ -61,17 +61,33 @@ def _quality_out(blob: DocumentBlob | None) -> QualityOut | None:
     )
 
 
-def _document_out(db: Session, document: Document) -> DocumentOut:
-    blob = db.scalar(select(DocumentBlob).where(DocumentBlob.id == document.blob_id))
-    job = db.scalar(
-        select(ContentJob)
-        .where(ContentJob.blob_id == document.blob_id, ContentJob.stage == "ingest")
-        .order_by(ContentJob.created_at.desc())
-    )
-    chapters_ready, has_booklet = booklet_service.ready_for(db, document.id)
+_UNSET = object()
+
+
+def _document_out(
+    db: Session,
+    document: Document,
+    blob: DocumentBlob | None | object = _UNSET,
+    job: ContentJob | None | object = _UNSET,
+    progress: "booklet_service.BookletProgress | None" = None,
+) -> DocumentOut:
+    """One library row. The list passes the batch results in, so nothing here
+    has to query per book."""
+    if blob is _UNSET:
+        blob = db.scalar(select(DocumentBlob).where(DocumentBlob.id == document.blob_id))
+    if job is _UNSET:
+        job = db.scalar(
+            select(ContentJob)
+            .where(ContentJob.blob_id == document.blob_id, ContentJob.stage == "ingest")
+            .order_by(ContentJob.created_at.desc())
+        )
+    progress = progress or booklet_service.shelf_progress(db, [document.id])[document.id]
     return DocumentOut(
-        chapters_ready=chapters_ready,
-        has_booklet=has_booklet,
+        chapters_ready=progress.chapters_ready,
+        has_booklet=progress.has_booklet,
+        chapters_planned=progress.chapters_planned,
+        page_budget=progress.page_budget,
+        chapters=progress.chapters,
         id=document.id,
         blob_id=document.blob_id,
         subject_id=document.subject_id,
@@ -89,7 +105,39 @@ def _document_out(db: Session, document: Document) -> DocumentOut:
 
 @router.get("/documents", response_model=list[DocumentOut])
 def list_documents(db: Session = Depends(student_db)):
-    return [_document_out(db, d) for d in door.list_documents(db)]
+    """The shelf, in a fixed number of queries.
+
+    This used to be three statements per book: the blob, the ingest job and the
+    booklet counts. On a phone that is the whole cost of opening the library, so
+    the three reads are batched for the whole shelf instead.
+    """
+    documents = door.list_documents(db)
+    if not documents:
+        return []
+    blob_ids = [d.blob_id for d in documents]
+    blobs = {
+        b.id: b
+        for b in db.scalars(select(DocumentBlob).where(DocumentBlob.id.in_(blob_ids)))
+    }
+    jobs: dict[uuid.UUID, ContentJob] = {}
+    for row in db.scalars(
+        select(ContentJob)
+        .where(ContentJob.blob_id.in_(blob_ids), ContentJob.stage == "ingest")
+        .order_by(ContentJob.created_at)
+    ):
+        # ascending, so the newest job for a blob is the one left standing
+        jobs[row.blob_id] = row
+    progress = booklet_service.shelf_progress(db, [d.id for d in documents])
+    return [
+        _document_out(
+            db,
+            d,
+            blob=blobs.get(d.blob_id),
+            job=jobs.get(d.blob_id),
+            progress=progress.get(d.id),
+        )
+        for d in documents
+    ]
 
 
 @router.get("/documents/{document_id}", response_model=DocumentOut)

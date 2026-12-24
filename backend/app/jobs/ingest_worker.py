@@ -95,6 +95,76 @@ def validate_contract(contract: object) -> dict:
     return contract  # type: ignore[return-value]
 
 
+STALE = (
+    "قراءة الكتاب اتوقفت في النص (السيرفر اتقفل وهو شغال)، وجاري إعادة المحاولة."
+)
+
+
+def ingest_deadline_seconds() -> int:
+    """How long one ingest may run before its `running` row is presumed dead.
+
+    A 1000-page book on one CPU is minutes, not seconds: extraction, OCR
+    fallback and segmentation all run inside this job. The grace is derived from
+    this number rather than typed twice, so the two cannot cross when it moves.
+    """
+    return int(getattr(settings, "ingest_deadline_seconds", 900) or 900)
+
+
+def reap_grace_seconds(deadline: int | None = None) -> int:
+    """How long a `running` row may sit before it is presumed dead."""
+    return (deadline if deadline is not None else ingest_deadline_seconds()) + 60
+
+
+def _stale_sql() -> str:
+    """Rows a dead worker left behind, back in the queue or finally failed.
+
+    Without this a `running` row is a dead end: the claim skips it, the student
+    sees a book that never finishes, and nothing retries it, because the worker
+    that held it is gone. `attempts >= max_attempts` is where it stops being a
+    retry and becomes a failure with a reason the student can act on.
+    """
+    return (
+        "UPDATE content_jobs "
+        "   SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END, "
+        "       progress_pct = CASE WHEN attempts >= max_attempts THEN 100 ELSE 0 END, "
+        "       error = CASE WHEN attempts >= max_attempts THEN :msg ELSE NULL END, "
+        "       claimed_at = NULL, "
+        "       finished_at = CASE WHEN attempts >= max_attempts THEN now() ELSE NULL END "
+        " WHERE status = 'running' "
+        "   AND COALESCE(claimed_at, started_at, created_at) < now() - make_interval(secs => :secs) "
+        "RETURNING id, blob_id, status"
+    )
+
+
+def reap_stale(session: Session | None = None, *, grace_seconds: int | None = None) -> int:
+    """Put rows a dead worker left behind back in the queue. Returns how many."""
+    grace = grace_seconds if grace_seconds is not None else reap_grace_seconds()
+    own = session is None
+    session = session or _session_factory()()
+    try:
+        rows = session.execute(text(_stale_sql()), {"secs": int(grace), "msg": STALE}).all()
+        for _, blob_id, status in rows:
+            if status == "failed":
+                # the document must say so too, or the library shows a book that
+                # is still "processing" forever
+                session.execute(
+                    text(
+                        "UPDATE document_blobs SET extraction_state = 'failed', "
+                        "extraction_error = :m WHERE id = :b"
+                    ),
+                    {"m": STALE[:2000], "b": blob_id},
+                )
+                session.execute(
+                    text("UPDATE documents SET status = 'failed' WHERE blob_id = :b"),
+                    {"b": blob_id},
+                )
+        session.commit()
+        return len(rows)
+    finally:
+        if own:
+            session.close()
+
+
 def _claim(session: Session) -> uuid.UUID | None:
     """Take one queued job, atomically. SKIP LOCKED lets several workers run."""
     job_id = session.execute(
@@ -439,6 +509,8 @@ def _run_job(job_id: uuid.UUID) -> None:
 
 
 def run_once() -> bool:
+    # every poll, so a job orphaned by a restart is retryable within one tick
+    reap_stale()
     session: Session = _session_factory()()
     try:
         job_id = _claim(session)

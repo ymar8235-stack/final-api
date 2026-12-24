@@ -110,7 +110,15 @@ def verify_chapter(
 
     start = chapter.get("page_start") or 1
     end = chapter.get("page_end") or source_pages
-    chapter_text = normalize(" ".join(pages_text.get(p, "") for p in range(start, end + 1)))
+    # The page check below allows a claim from the page before or after the
+    # chapter, so the evidence has to reach that far too. A window narrower than
+    # the one it permits turns a true quotation from an allowed page into a
+    # blocking failure, and a block is what drops a chapter.
+    first_page = max(1, start - 1)
+    last_page = min(source_pages, end + 1)
+    chapter_text = normalize(
+        " ".join(pages_text.get(p, "") for p in range(first_page, last_page + 1))
+    )
     chapter_numbers = numbers_in(chapter_text)
 
     # 1. page references exist and belong to this chapter
@@ -194,19 +202,38 @@ def verify_chapter(
     metrics: dict[str, float] = {}
     defined = [term for term, _ in _defined_terms(chapter)]
     seen_definitions: set[str] = set(t for t in defined if t in chapter_text)
-    for index, section in enumerate(chapter.get("sections") or [], 1):
+    for index, section in enumerate(chapter.get("sections") or []):
         where = f"sections[{index}]"
         explanation = " ".join(str(p) for p in (section.get("explanation") or []))
         got = readability_metrics(explanation)
+        too_long = False
         if got["words"] >= 40:
             metrics[where] = got["mean_sentence_words"]
-            if got["mean_sentence_words"] > MAX_MEAN_SENTENCE:
+            too_long = got["mean_sentence_words"] > MAX_MEAN_SENTENCE
+            if too_long:
                 fail(
                     "readability",
                     where,
                     f"متوسط الجملة {got['mean_sentence_words']} كلمة (الحد {MAX_MEAN_SENTENCE})",
                     "قسّم الجمل الطويلة، سطر واحد لكل فكرة",
                 )
+        # A section written as one-line fragments is not an explanation, and the
+        # sentence-length rule above rewards exactly that shape: short sentences
+        # average low. One paragraph of three sentences is the smallest thing that
+        # reads as teaching. It is a rewrite trigger, never a reason to drop.
+        paragraphs = [str(p) for p in (section.get("explanation") or [])]
+        # only when the sentences are already short enough: one 40-word sentence is
+        # the length rule's business, and complaining twice about one paragraph is
+        # noise in a report somebody has to read
+        if not too_long and paragraphs and not any(
+            len([x for x in _SENTENCE_SPLIT.split(p) if x.strip()]) >= 3 for p in paragraphs
+        ):
+            fail(
+                "readability",
+                where,
+                "القسم كله سطور قصيرة، مفيش فقرة شرح واحدة",
+                "اكتب فقرة واحدة على الأقل من ٣ جمل تشرح الفكرة، وبعدها التفاصيل",
+            )
         title = normalize(str(section.get("title") or ""))
         used_here = {t for t in defined if t and t in normalize(explanation)}
         defined_here = {t for t in used_here if t in seen_definitions or t in title}

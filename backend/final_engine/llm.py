@@ -59,7 +59,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 DEFAULT_MODELS = {
@@ -453,6 +453,88 @@ def reset_budget() -> None:
         _WARNED.clear()
 
 
+# --------------------------------------------------------------------------
+# The daily wall. A 429 that says the free allowance for the day is gone is not
+# the weather: it is a fact about the account until midnight UTC. The chain used
+# to keep asking - 52 of one run's 68 calls were the same daily-quota 429, 26 to
+# each Cloudflare model - so four minutes of a five-minute job went on learning
+# what the first answer had already said.
+#
+# In memory, like the budget: a redeploy forgets it, and the provider's own 429 is
+# the backstop when it does.
+# --------------------------------------------------------------------------
+
+_RETIRED: dict[str, float] = {}
+_RETIRED_LOCK = threading.Lock()
+
+# What "the day is gone" looks like, as opposed to "slow down". Cloudflare says
+# "used up your daily free allocation of 10,000 neurons"; Gemini names a
+# `...PerDay...` quota. A per-minute limit says "per minute" or "retry in 12s" and
+# keeps its place in the chain, because it is the one that recovers.
+_DAILY_QUOTA = re.compile(
+    r"daily free allocation|used up your daily|per[-_ ]?day|daily (quota|limit)|"
+    r"quota[-_ ]?exceeded|neurons",
+    re.IGNORECASE,
+)
+
+
+def is_daily_quota(exc: "LLMHTTPError") -> bool:
+    """A 429 that will still be true tomorrow morning."""
+    if exc.status != 429:
+        return False
+    return bool(_DAILY_QUOTA.search(f"{exc} {exc.provider_status or ''}"))
+
+
+def _retirement_key(entry: ModelEntry, exc: "LLMHTTPError") -> str:
+    """How far the wall reaches.
+
+    Cloudflare's allowance is per account - its message is about 10,000 neurons,
+    not about one model - so both of its models are finished for the day. Gemini's
+    free tier is metered per model, so only the model that said so steps out.
+    """
+    text = f"{exc} {exc.provider_status or ''}"
+    if re.search(r"neurons|daily free allocation", text, re.IGNORECASE):
+        return entry.provider
+    return entry.label
+
+
+def _next_reset() -> float:
+    """Midnight UTC, when the free allowance is renewed."""
+    now = datetime.now(timezone.utc)
+    return (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ).timestamp()
+
+
+def retire(entry: ModelEntry, exc: "LLMHTTPError") -> str:
+    """Take a model, or its whole provider, out of the chain until the reset."""
+    key = _retirement_key(entry, exc)
+    with _RETIRED_LOCK:
+        _RETIRED[key] = _next_reset()
+    return key
+
+
+def retired_until(key: str) -> float | None:
+    with _RETIRED_LOCK:
+        until = _RETIRED.get(key)
+        if until is None:
+            return None
+        if time.time() >= until:
+            _RETIRED.pop(key, None)
+            return None
+        return until
+
+
+def is_retired(entry: ModelEntry) -> bool:
+    return retired_until(entry.provider) is not None or retired_until(entry.label) is not None
+
+
+def reset_retired() -> None:
+    """For tests, and for an operator who knows the allowance was renewed."""
+    with _RETIRED_LOCK:
+        _RETIRED.clear()
+
+
 def _neurons(data: dict) -> int:
     """What the provider says the call cost, when it says anything."""
     for path in (("usage", "neurons"), ("usage", "neuron_count"), ("neurons",),
@@ -654,10 +736,23 @@ def complete(
             "no LLM provider configured: set FINAL_LLM_MODELS and the provider's key"
         )
     budget_guard()
+    # A model that told us its day is over does not get asked again: the chain is
+    # re-read on every call, and the answer cannot have changed since.
+    retired = [e.label for e in entries if is_retired(e)]
+    if retired:
+        _log(f"skipping models whose daily quota is spent: {', '.join(retired)}")
+    entries = [e for e in entries if not is_retired(e)]
+    if not entries:
+        raise LLMBudgetExhausted(BUDGET_SPENT_AR)
     messages = [{"role": "user", "content": prompt}]
     attempts: list[str] = []
     last: Exception | None = None
     for entry in entries:
+        if is_retired(entry):
+            # a model retired by an earlier rung of this same loop: the account's
+            # allowance does not come back inside one chapter
+            attempts.append(f"{entry.label} daily quota spent")
+            continue
         msgs = list(messages)
         repairs_left = 1 if parse is not None else 0
         attempt = 0
@@ -743,6 +838,16 @@ def complete(
                 raise
             except LLMHTTPError as exc:
                 last = exc
+                if is_daily_quota(exc):
+                    # Not the weather: no retry, no backoff, straight to the next
+                    # model, and this one is out until the allowance resets.
+                    key = retire(entry, exc)
+                    _record(model=entry.label, attempt=attempt + 1, per_call=per_call,
+                            result="quota", status=exc.status, error=str(exc)[:300])
+                    _log(f"model={entry.label} daily quota spent: retiring {key} "
+                         f"until 00:00 UTC")
+                    attempts.append(f"{entry.label} daily quota spent")
+                    break
                 # the reason travels with the model name into the job row: a
                 # bare "0" tells an operator nothing about what went wrong
                 reason = "empty answer" if not exc.retry_same else exc.provider_status

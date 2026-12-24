@@ -36,7 +36,11 @@ MUTED = "#6b7280"
 TINT = "#f3f5f9"
 
 CSS = """
-@font-face { font-family: "CairoX"; src: url("FONTDIR/Cairo.ttf"); font-weight: 200 900; }
+# Cairo transposes Arabic letters under this engine: «الإدارية» comes out
+# «اإلدارية», «معايير» as «معايري», «الشركات» as «الرشكات», and the join in
+# «المحاسبة» breaks. Measured, not assumed: the same words in Amiri render
+# correctly on the same page, and Noto Kufi Arabic renders them correctly too.
+@font-face { font-family: "KufiX"; src: url("FONTDIR/NotoKufiArabic.ttf"); font-weight: 100 900; }
 @font-face { font-family: "AmiriX"; src: url("FONTDIR/Amiri-Regular.ttf"); font-weight: 400; }
 @font-face { font-family: "AmiriX"; src: url("FONTDIR/Amiri-Bold.ttf"); font-weight: 700; }
 
@@ -45,15 +49,19 @@ CSS = """
   margin: 16mm 15mm 18mm 15mm;
   @bottom-right {
     content: "أحمد عمار · المحاسبة المالية";
-    font-family: "CairoX"; font-size: 7pt; color: #8a93a3; padding-top: 3mm;
+    font-family: "KufiX"; font-size: 7pt; color: #8a93a3; padding-top: 3mm;
   }
   @bottom-left {
     content: counter(page, arabic-indic);
-    font-family: "CairoX"; font-weight: 800; font-size: 11.5pt; color: #e8730c;
+    font-family: "KufiX"; font-weight: 800; font-size: 11.5pt; color: #e8730c;
     padding-top: 2mm;
   }
 }
-@page cover { margin: 0; }
+@page cover { margin: 0 }
+/* A one-chapter booklet starts on page 1 instead of sitting on a cover with a
+   band of air in it. Only the first page has no margin (so the navy band still
+   reaches the edge); everything that follows it uses the normal margins. */
+@page :first { margin: 0 }
 
 html, body { margin: 0; padding: 0; }
 ol, ul { list-style-type: arabic-indic; }
@@ -62,10 +70,10 @@ body {
   line-height: 1.62; direction: rtl;
   -webkit-print-color-adjust: exact; print-color-adjust: exact;
 }
-h1, h2, h3, .cairo { font-family: "CairoX", sans-serif; }
-.small-en { font-family: "CairoX", sans-serif; font-size: 7.4pt; color: #8a93a3; letter-spacing: .2px; }
+h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
+.small-en { font-family: "KufiX", sans-serif; font-size: 7.4pt; color: #8a93a3; letter-spacing: .2px; }
 .badge {
-  font-family: "CairoX"; font-size: 6.9pt; font-weight: 600; color: #e8730c;
+  font-family: "KufiX"; font-size: 6.9pt; font-weight: 600; color: #e8730c;
   border: .4pt solid #e8730c; border-radius: 2mm; padding: .2mm 1.4mm;
   white-space: nowrap; background: #fff;
 }
@@ -74,40 +82,40 @@ h1, h2, h3, .cairo { font-family: "CairoX", sans-serif; }
 .cover { page: cover; position: relative; height: 295mm; width: 210mm; display: flex; flex-direction: column; overflow: hidden; }
 .cover-band { background: #12233f; color: #fff; padding: 15mm 18mm 10mm; position: relative; }
 .cover-band .rule { position: absolute; top: 0; right: 0; left: 0; height: 2.6mm; background: #e8730c; }
-.cover-label { font-family: "CairoX"; font-size: 9pt; font-weight: 600; color: #f2a768; letter-spacing: .3px; }
-.cover-title { font-family: "CairoX"; font-weight: 900; font-size: 42pt; line-height: 1.1; margin: 3mm 0 1mm; }
-.cover-en { font-family: "CairoX"; font-weight: 400; font-size: 13pt; color: #f2b27e; letter-spacing: 3px; }
+.cover-label { font-family: "KufiX"; font-size: 9pt; font-weight: 600; color: #f2a768; letter-spacing: .3px; }
+.cover-title { font-family: "KufiX"; font-weight: 900; font-size: 42pt; line-height: 1.1; margin: 3mm 0 1mm; }
+.cover-en { font-family: "KufiX"; font-weight: 400; font-size: 13pt; color: #f2b27e; letter-spacing: 3px; }
 .cover-chips { display: flex; gap: 3.4mm; margin-top: 6.5mm; }
 .chip {
   border: .5pt solid rgba(255,255,255,.35); border-radius: 2mm; padding: 1.6mm 3mm;
-  font-family: "CairoX"; font-size: 8pt; color: #dfe5ee;
+  font-family: "KufiX"; font-size: 8pt; color: #dfe5ee;
 }
 .chip b { color: #fff; font-weight: 700; }
 .cover-body { flex: 1; padding: 6.5mm 18mm 0; display: flex; flex-direction: column; }
 .sec-head { display: flex; align-items: baseline; gap: 3mm; border-bottom: 1.2pt solid #12233f; padding-bottom: 1.6mm; margin-bottom: 3.5mm; }
 .sec-head .ar::before { content: ""; display: inline-block; width: 3.4mm; height: 3.4mm; background: #e8730c; margin-left: 2.8mm; vertical-align: middle; }
-.sec-head .ar { font-family: "CairoX"; font-weight: 800; font-size: 13.5pt; color: #12233f; }
-.sec-head .en { font-family: "CairoX"; font-size: 8pt; color: #8a93a3; letter-spacing: .4px; }
+.sec-head .ar { font-family: "KufiX"; font-weight: 800; font-size: 13.5pt; color: #12233f; }
+.sec-head .en { font-family: "KufiX"; font-size: 8pt; color: #8a93a3; letter-spacing: .4px; }
 .sec-head .fill { flex: 1; }
 .idx { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .idx tr { border-bottom: .4pt dotted #c9cfda; }
 .idx td { padding: .95mm 0; vertical-align: middle; }
 .idx .n span {
-  display: inline-block; font-family: "CairoX"; font-weight: 800; font-size: 8.2pt; color: #fff;
+  display: inline-block; font-family: "KufiX"; font-weight: 800; font-size: 8.2pt; color: #fff;
   background: #12233f; width: 6.6mm; height: 5.8mm; line-height: 5.8mm; text-align: center;
   border-radius: 1.2mm;
 }
-.idx .t { font-family: "CairoX"; font-weight: 700; font-size: 9.6pt; color: #12233f; }
-.idx .te { font-family: "CairoX"; font-size: 7.2pt; color: #8a93a3; padding-right: 3mm; text-align: right; }
-.idx .p { font-family: "CairoX"; font-weight: 800; font-size: 9.6pt; color: #e8730c; text-align: left; width: 12mm; }
+.idx .t { font-family: "KufiX"; font-weight: 700; font-size: 9.6pt; color: #12233f; }
+.idx .te { font-family: "KufiX"; font-size: 7.2pt; color: #8a93a3; padding-right: 3mm; text-align: right; }
+.idx .p { font-family: "KufiX"; font-weight: 800; font-size: 9.6pt; color: #e8730c; text-align: left; width: 12mm; }
 .src { margin-top: 0; border: .5pt solid #dde2ea; border-radius: 1.6mm; padding: 3mm 4mm; margin-bottom: 3mm; }
-.src-h { font-family: "CairoX"; font-weight: 800; font-size: 9.4pt; color: #12233f; margin-bottom: 1mm; }
+.src-h { font-family: "KufiX"; font-weight: 800; font-size: 9.4pt; color: #12233f; margin-bottom: 1mm; }
 .src-b { font-size: 8.8pt; line-height: 1.5; color: #3a4250; }
 .howto { position: absolute; bottom: 14mm; right: 18mm; left: 18mm; background: #fdf1e6; border-right: 1.4mm solid #e8730c; padding: 3.2mm 4.5mm; }
 .howto h3 { margin: 0 0 2mm; font-size: 10.5pt; color: #12233f; font-weight: 800; }
 .howto ul { margin: 0; padding-right: 4.5mm; }
 .howto li { font-size: 8.6pt; line-height: 1.5; margin-bottom: .7mm; }
-.cover-foot { background: #12233f; color: #fff; padding: 2.8mm 18mm; display: flex; justify-content: space-between; font-family: "CairoX"; font-size: 7.6pt; }
+.cover-foot { background: #12233f; color: #fff; padding: 2.8mm 18mm; display: flex; justify-content: space-between; font-family: "KufiX"; font-size: 7.6pt; }
 .cover-foot .o { color: #f2a768; }
 
 /* ---------- written chapter: intro, sections, examples ---------- */
@@ -116,20 +124,26 @@ h1, h2, h3, .cairo { font-family: "CairoX", sans-serif; }
   font-size: 10.4pt; line-height: 1.7; margin-top: 4mm; break-inside: avoid;
 }
 .lead b { color: #12233f; }
+/* The cover's intro block takes the band between the index and the how-to.
+   His rule for these booklets is no empty space, and a first page that is two
+   thirds air reads as unfinished — and it is the one page he judges. */
+.cover-body .lead {
+  flex: 1; display: flex; flex-direction: column; justify-content: center;
+}
 .section { margin-top: 5mm; break-inside: auto; }
 .sec-h {
   display: flex; align-items: baseline; gap: 2.4mm; margin-bottom: 2.2mm;
   break-after: avoid; break-inside: avoid;
 }
 .sec-h .t::before { content: ""; display: inline-block; width: 2.6mm; height: 2.6mm; background: #e8730c; border-radius: .6mm; margin-left: 2.2mm; vertical-align: middle; }
-.sec-h .t { font-family: "CairoX"; font-weight: 800; font-size: 10.8pt; color: #12233f; }
+.sec-h .t { font-family: "KufiX"; font-weight: 800; font-size: 10.8pt; color: #12233f; }
 .sec-h .line { flex: 1; border-bottom: .4pt dotted #c9cfda; }
 .explain p { margin: 0 0 2mm; font-size: 10pt; line-height: 1.65; text-align: justify; }
 .example {
   border: .5pt solid #cdd5e2; border-right: 1.4mm solid #e8730c; border-radius: 1.4mm;
   background: #fffdfa; padding: 2.6mm 3mm; margin: 2mm 0 2.4mm; break-inside: avoid;
 }
-.example .ttl { font-family: "CairoX"; font-weight: 800; font-size: 9pt; color: #e8730c; margin-bottom: 1.2mm; }
+.example .ttl { font-family: "KufiX"; font-weight: 800; font-size: 9pt; color: #e8730c; margin-bottom: 1.2mm; }
 .example .pr { font-size: 9.4pt; line-height: 1.55; }
 .example ol { margin: 1.2mm 0; padding-right: 5mm; }
 .example li { font-size: 9.2pt; line-height: 1.5; }
@@ -141,11 +155,11 @@ table.mcq2 td.right { color: #12233f; font-weight: 700; }
 /* ---------- end map ---------- */
 table.map { width: 100%; border-collapse: collapse; font-size: 9.4pt; }
 table.map tr { break-inside: avoid; }
-table.map th { background: #12233f; color: #fff; font-family: "CairoX"; font-weight: 700; font-size: 8.4pt; padding: 1.9mm 2.2mm; text-align: right; }
+table.map th { background: #12233f; color: #fff; font-family: "KufiX"; font-weight: 700; font-size: 8.4pt; padding: 1.9mm 2.2mm; text-align: right; }
 table.map td { padding: 2.15mm 2.4mm; border-bottom: .4pt solid #dde2ea; }
 table.map tr:nth-child(even) td { background: #f3f5f9; }
-table.map .mn span { display: inline-block; font-family: "CairoX"; font-weight: 800; font-size: 8pt; color: #fff; background: #12233f; width: 6mm; height: 5.4mm; line-height: 5.4mm; text-align: center; border-radius: 1.1mm; }
-table.map .mt { font-family: "CairoX"; font-weight: 700; color: #12233f; }
+table.map .mn span { display: inline-block; font-family: "KufiX"; font-weight: 800; font-size: 8pt; color: #fff; background: #12233f; width: 6mm; height: 5.4mm; line-height: 5.4mm; text-align: center; border-radius: 1.1mm; }
+table.map .mt { font-family: "KufiX"; font-weight: 700; color: #12233f; }
 .legend { display: flex; gap: 5mm; margin-top: 5mm; flex-wrap: wrap; break-inside: avoid; }
 .legend .lg { flex: 1; font-size: 8.8pt; color: #3a4250; line-height: 1.5; }
 .map-note { margin-top: 4mm; font-size: 8.6pt; color: #3a4250; background: #fdf1e6; border-right: 1.2mm solid #e8730c; padding: 2.6mm 3.4mm; }
@@ -157,19 +171,19 @@ table.map .mt { font-family: "CairoX"; font-weight: 700; color: #12233f; }
   display: flex; align-items: center; gap: 4mm; break-after: avoid;
 }
 .ch-num {
-  font-family: "CairoX"; font-weight: 900; font-size: 15pt; color: #fff; background: #e8730c;
+  font-family: "KufiX"; font-weight: 900; font-size: 15pt; color: #fff; background: #e8730c;
   width: 11mm; height: 11mm; border-radius: 1.8mm; display: flex; align-items: center; justify-content: center;
 }
 .ch-t { flex: 1; }
-.ch-t .ar { font-family: "CairoX"; font-weight: 800; font-size: 14pt; line-height: 1.25; }
-.ch-t .en { font-family: "CairoX"; font-size: 7.6pt; color: #9fb0c9; letter-spacing: .3px; }
-.ch-range { font-family: "CairoX"; font-size: 7.6pt; color: #dfe5ee; border: .5pt solid rgba(255,255,255,.3); border-radius: 1.6mm; padding: 1.2mm 2.4mm; }
+.ch-t .ar { font-family: "KufiX"; font-weight: 800; font-size: 14pt; line-height: 1.25; }
+.ch-t .en { font-family: "KufiX"; font-size: 7.6pt; color: #9fb0c9; letter-spacing: .3px; }
+.ch-range { font-family: "KufiX"; font-size: 7.6pt; color: #dfe5ee; border: .5pt solid rgba(255,255,255,.3); border-radius: 1.6mm; padding: 1.2mm 2.4mm; }
 
 .block { margin-top: 5mm; }
 .block-head { display: flex; align-items: baseline; gap: 2.6mm; margin-bottom: 2.6mm; break-after: avoid; break-inside: avoid; }
 .block-head .bar { width: 1.2mm; height: 4.6mm; background: #e8730c; }
-.block-head .ar { font-family: "CairoX"; font-weight: 800; font-size: 11.4pt; color: #12233f; }
-.block-head .en { font-family: "CairoX"; font-size: 7.4pt; color: #8a93a3; letter-spacing: .3px; }
+.block-head .ar { font-family: "KufiX"; font-weight: 800; font-size: 11.4pt; color: #12233f; }
+.block-head .en { font-family: "KufiX"; font-size: 7.4pt; color: #8a93a3; letter-spacing: .3px; }
 .block-head .line { flex: 1; border-bottom: .4pt solid #dde2ea; }
 
 .points { margin: 0; padding: 0; list-style: none; }
@@ -179,7 +193,7 @@ table.map .mt { font-family: "CairoX"; font-weight: 700; color: #12233f; }
 }
 .points li .mk {
   position: absolute; right: 0; top: .4mm; width: 4.4mm; height: 4.4mm; background: #12233f;
-  color: #fff; font-family: "CairoX"; font-weight: 700; font-size: 6.8pt; border-radius: 1mm;
+  color: #fff; font-family: "KufiX"; font-weight: 700; font-size: 6.8pt; border-radius: 1mm;
   display: flex; align-items: center; justify-content: center;
 }
 .points li .badge { margin-right: .8mm; }
@@ -191,22 +205,22 @@ table.cols2 > tbody > tr > td { width: 50%; vertical-align: top; padding: 0; }
   border: .5pt solid #cdd5e2; border-top: 1.1mm solid #12233f; border-radius: 1.6mm;
   padding: 2.6mm 3mm; break-inside: avoid; background: #fff; margin: 0 0 3mm;
 }
-.def .term { font-family: "CairoX"; font-weight: 800; font-size: 9.6pt; color: #12233f; margin-bottom: .8mm; }
+.def .term { font-family: "KufiX"; font-weight: 800; font-size: 9.6pt; color: #12233f; margin-bottom: .8mm; }
 .def .body { font-size: 9.2pt; line-height: 1.55; }
 .def .foot { display: flex; justify-content: space-between; align-items: center; margin-top: 1.6mm; }
 
 table.cmp { width: 100%; border-collapse: collapse; font-size: 9.2pt; break-inside: avoid; }
 table.cmp th {
-  background: #12233f; color: #fff; font-family: "CairoX"; font-weight: 700; font-size: 8.6pt;
+  background: #12233f; color: #fff; font-family: "KufiX"; font-weight: 700; font-size: 8.6pt;
   padding: 1.8mm 2.2mm; text-align: right; border-left: .4pt solid rgba(255,255,255,.18);
 }
 table.cmp td { padding: 1.5mm 2.2mm; border-bottom: .4pt solid #dde2ea; border-left: .4pt solid #eceff4; }
 table.cmp tr:nth-child(even) td { background: #f3f5f9; }
 table.cmp tr:last-child td { border-bottom: .8pt solid #12233f; }
-.cmp-foot { display: flex; justify-content: space-between; margin-top: 1.4mm; font-size: 7.4pt; color: #8a93a3; font-family: "CairoX"; }
+.cmp-foot { display: flex; justify-content: space-between; margin-top: 1.4mm; font-size: 7.4pt; color: #8a93a3; font-family: "KufiX"; }
 
 .qa .item { break-inside: avoid; margin-bottom: 3.2mm; }
-.qa .q { font-family: "CairoX"; font-weight: 700; font-size: 9pt; color: #12233f; margin-bottom: 1mm; }
+.qa .q { font-family: "KufiX"; font-weight: 700; font-size: 9pt; color: #12233f; margin-bottom: 1mm; }
 .qa .q .num { color: #e8730c; }
 .qa .a { font-size: 9pt; line-height: 1.5; background: #fdf1e6; border-right: .9mm solid #e8730c; padding: 1.8mm 2.4mm; }
 .qa .a .badge { margin-right: 1.4mm; background: #fff; }
@@ -285,8 +299,9 @@ def _cover(model) -> str:
         # A one-chapter booklet has room on its first page for what the chapter
         # is about, so the page explains instead of sitting half empty.
         ch = chapters[0]
-        intro = (ch.get("intro") or "").strip()
-        short = " ".join(intro.split()[:45]) + (" …" if len(intro.split()) > 45 else "")
+        # the whole intro, not the first 45 words: the cover has the room, and a
+        # truncated lead left the box mostly empty under a rule about no empty space
+        short = (ch.get("intro") or "").strip()
         stats = [
             f"{arabic_digits(len(ch.get('sections') or []))} أقسام",
             f"{arabic_digits(len(ch.get('points') or []))} نقاط",

@@ -37,6 +37,47 @@ from . import llm
 
 Progress = Callable[[str, int], None]
 
+# What the verifier is allowed to see. `plan` is the writer's own scaffolding and
+# `model`/`models` say who wrote it: neither is rendered, so neither is a claim the
+# book has to carry. They were being checked as content, which made a year in the
+# planner's thesis a blocking failure that dropped a chapter the renderer never
+# reads.
+NOT_SHIPPED = ("plan", "model", "models")
+
+# What the chapter's own answer keeps, when a repair returns a whole chapter.
+# Everything else about the chapter is ours and cannot come back from a model that
+# was never told it: the page span, the plan, the attribution. Losing them was how
+# a repaired chapter reached the app with an empty model and no thesis.
+CHAPTER_CONTENT = ("intro", "sections", "points", "definitions", "questions")
+
+# What a second verification cannot rediscover. A duplicate is removed before the
+# first check, so the check that runs after a repair sees a clean chapter and would
+# report that none was ever there.
+CARRIED = ("duplicates_removed", "items_fixed")
+
+
+def _shipped(chapter: dict) -> dict:
+    return {k: v for k, v in chapter.items() if k not in NOT_SHIPPED}
+
+
+def _carry(previous: dict, report: dict) -> dict:
+    """Keep what the chapter already did to itself across a re-verification."""
+    for key in CARRIED:
+        if previous.get(key) is not None and report.get(key) is None:
+            report[key] = previous[key]
+    removed = [w for w in (previous.get("warnings") or []) if w.get("code") == "duplicate"]
+    if removed:
+        report["warnings"] = removed + list(report.get("warnings") or [])
+    return report
+
+
+def _verify(chapter: dict, *, pages_map: dict[int, str], source_pages: int,
+            brief: dict | None) -> dict:
+    """Verify what a student will read, with the evidence the chapter had."""
+    return verify.verify_chapter(
+        _shipped(chapter), pages_text=pages_map, source_pages=source_pages, brief=brief
+    )
+
 
 class NoSuchChapter(ValueError):
     """The book has chapters, and not the one that was asked for.
@@ -125,6 +166,7 @@ def write_chapter(
     brief: dict,
     book_title: str,
     chapters_en: dict[int, str] | None = None,
+    book_pages: dict[int, str] | None = None,
     plan: dict | None = None,
     spine: list[dict] | None = None,
     max_repairs: int = 1,
@@ -139,7 +181,11 @@ def write_chapter(
     a booklet and a dump. A planner that fails falls back to a plan built from the
     understand step, so a provider hiccup costs the ordering and never the chapter.
     """
-    pages_map = {page: body for page, body in _pages_of(text)}
+    # The book's own pages when the caller has them. The verifier allows a claim
+    # from the page before or after the chapter, and it can only honour that
+    # allowance if it can read those pages: a window narrower than the check turns
+    # a true quotation into a blocking failure.
+    pages_map = book_pages or {page: body for page, body in _pages_of(text)}
 
     understanding = llm.complete_json(
         prompts.UNDERSTAND_PROMPT.format(
@@ -350,9 +396,7 @@ def write_chapter(
     # A repeated question is removed before anything else looks at the chapter:
     # keeping the first copy is the whole fix, and it is deterministic.
     chapter, duplicates = verify.drop_duplicates(chapter)
-    report = verify.verify_chapter(
-        chapter, pages_text=pages_map, source_pages=page_end, brief=brief
-    )
+    report = _verify(chapter, pages_map=pages_map, source_pages=page_end, brief=brief)
     if duplicates:
         report.setdefault("warnings", []).extend(
             {
@@ -368,8 +412,9 @@ def write_chapter(
     repairs = 0
     while not report["ok"] and repairs < max_repairs:
         repairs += 1
+        before_repair = copy.deepcopy(chapter)
         try:
-            chapter = llm.complete_json(
+            repaired = llm.complete_json(
                 prompts.REPAIR_PROMPT.format(
                     # blocking only: a long sentence has its own cheaper repair
                     # below, and it must not drag the whole chapter through a
@@ -383,11 +428,10 @@ def write_chapter(
             )
         except (llm.LLMError, llm.LLMNotConfigured):
             break
-        chapter.setdefault("n", n)
-        chapter.setdefault("title_ar", title_ar)
-        report = verify.verify_chapter(
-            chapter, pages_text=pages_map, source_pages=page_end, brief=brief
-        )
+        if not isinstance(repaired, dict):
+            break
+        chapter = {**before_repair, **{k: v for k, v in repaired.items() if k in CHAPTER_CONTENT}}
+        report = _carry(report, _verify(chapter, pages_map=pages_map, source_pages=page_end, brief=brief))
 
     # A blocking failure that survived the whole-chapter rewrite gets one
     # targeted chance: only the items that failed, in a call whose output is a
@@ -461,6 +505,7 @@ def _repair_blocking_items(
     and the chapter's own text, so the model corrects a figure or a page against
     the book instead of rewriting a chapter it cannot fit in its output budget.
     """
+    prior = report
     blocking = report.get("blocking") or []
     groups: dict[str, set[int]] = {}
     for failure in blocking:
@@ -514,9 +559,7 @@ def _repair_blocking_items(
                 items[index] = item
         chapter[name] = items
 
-    report = verify.verify_chapter(
-        chapter, pages_text=pages_map, source_pages=source_pages, brief=brief
-    )
+    report = _carry(prior, _verify(chapter, pages_map=pages_map, source_pages=source_pages, brief=brief))
     # Same rule as the readability rewrite: a repair must never make the chapter
     # worse than it was. A fixed question that introduced a new unsupported figure
     # is thrown away.
@@ -527,9 +570,7 @@ def _repair_blocking_items(
         if (f.get("code"), f.get("where")) not in before_blocking
     }
     if len(report.get("blocking") or []) > len(blocking) or new_blocking:
-        reverted = verify.verify_chapter(
-            before, pages_text=pages_map, source_pages=source_pages, brief=brief
-        )
+        reverted = _carry(prior, _verify(before, pages_map=pages_map, source_pages=source_pages, brief=brief))
         reverted["items_reverted"] = sorted(new_blocking)[:5]
         return before, reverted
     report["items_fixed"] = sum(len(v) for v in groups.values())
@@ -552,6 +593,7 @@ def _repair_readability(
     a worse result. The section keeps its page, its example and its table; only
     `explanation` is replaced.
     """
+    prior = report
     sections = chapter.get("sections") or []
     before_chapter = copy.deepcopy(chapter)
     before_blocking = {(f.get("code"), f.get("where")) for f in (report.get("blocking") or [])}
@@ -561,7 +603,7 @@ def _repair_readability(
         if f.get("code") == "readability"
     }
     fixed = 0
-    for index, section in enumerate(sections, 1):
+    for index, section in enumerate(sections):
         if fixed >= MAX_READABILITY_FIXES:
             break
         where = f"sections[{index}]"
@@ -591,12 +633,10 @@ def _repair_readability(
         if not explanation:
             # an empty rewrite is worse than a long sentence: keep what shipped
             continue
-        sections[index - 1] = {**section, "explanation": explanation}
+        sections[index] = {**section, "explanation": explanation}
         fixed += 1
     chapter["sections"] = sections
-    report = verify.verify_chapter(
-        chapter, pages_text=pages_map, source_pages=source_pages, brief=brief
-    )
+    report = _carry(prior, _verify(chapter, pages_map=pages_map, source_pages=source_pages, brief=brief))
     # A rewrite must never cost the chapter. If the new prose introduced a claim
     # the book does not carry — a number that changed, a page that moved — the
     # repair is thrown away and the chapter ships as it was written, with its long
@@ -608,9 +648,7 @@ def _repair_readability(
         if (f.get("code"), f.get("where")) not in before_blocking
     }
     if new_blocking:
-        reverted = verify.verify_chapter(
-            before_chapter, pages_text=pages_map, source_pages=source_pages, brief=brief
-        )
+        reverted = _carry(prior, _verify(before_chapter, pages_map=pages_map, source_pages=source_pages, brief=brief))
         reverted["readability_fixed"] = 0
         reverted["readability_reverted"] = sorted(new_blocking)[:5]
         return before_chapter, reverted
@@ -795,6 +833,7 @@ def build_booklet(
             brief=brief,
             book_title=title_ar,
             chapters_en=chapters_en,
+            book_pages=pages_text,
             max_repairs=max_repairs,
             # a chapter that died at section five resumes at section five
             draft=(drafts or {}).get(str(span["n"])),
@@ -827,6 +866,20 @@ def build_booklet(
         "verification": {
             "ok": all(r["ok"] for r in reports),
             "chapters": len(reports),
+            # A count with nothing under it cannot be checked: a finished run read
+            # `failures: 1` and there was no way to learn which failure it meant.
+            "items": [
+                {
+                    "chapter": r.get("chapter"),
+                    "code": f.get("code"),
+                    "where": f.get("where"),
+                    "severity": f.get("severity"),
+                    "detail": str(f.get("detail") or "")[:200],
+                }
+                for r in reports
+                for f in (r.get("failures") or [])
+            ][:40],
+            "blocking": sum(len(r.get("blocking") or []) for r in reports),
             "failures": sum(len(r["failures"]) for r in reports),
             "warnings": sum(len(r.get("warnings") or []) for r in reports),
             "readability_fixed": sum(int(r.get("readability_fixed") or 0) for r in reports),
@@ -838,3 +891,143 @@ def build_booklet(
     if on_progress:
         on_progress("done", 95)
     return model
+
+
+# ---------------------------------------------------------------------------
+# The extraction-first chapter: blocks from the book, a model only where it earns
+# its place
+
+
+def write_chapter_blocks(
+    *,
+    n: int,
+    title_ar: str,
+    pages_text: dict[int, str],
+    page_start: int,
+    page_end: int,
+    segments: list[dict] | None = None,
+    brief: dict | None = None,
+    max_topics: int = 6,
+    model_calls: list | None = None,
+    reuse_book_prose: bool = False,
+    page_budget: int | None = None,
+) -> dict:
+    """One chapter as typed blocks, and the number of model calls it took.
+
+    Extraction first: the book's tables, definitions and lists are lifted with
+    rules, and a model is asked for a paragraph only for a topic the book leaves
+    unexplained. Questions are one call for the chapter, because a question bank
+    is the one thing a book rarely writes in usable form.
+
+    Returns the chapter and the calls it cost. The count is the product's cost
+    model, so it is returned rather than logged.
+    """
+    from . import booklet_blocks as blocks_doc
+    from . import booklet_extract as extract
+
+    calls: list[dict] = model_calls if model_calls is not None else []
+    brief = brief or {}
+
+    from . import booklet_lint as lint
+
+    book_text = "\n".join(pages_text.get(p, "") for p in range(page_start, page_end + 1))
+    vocabulary = lint.Vocabulary(book_text)
+
+    def model(**kwargs) -> dict:
+        topic_title = kwargs.get("title") or ""
+        source_text = (kwargs.get("text") or "")[:12000]
+        for attempt in (1, 2):
+            calls.append({"call": "paragraph", "topic": topic_title, "attempt": attempt})
+            got = llm.complete_json(
+                prompts.PARAGRAPH_PROMPT.format(
+                    title_ar=title_ar,
+                    topic_title=topic_title,
+                    brief=spec.brief_text(brief),
+                    source_text=source_text,
+                ),
+                system=prompts.PARAGRAPH_SYSTEM,
+                max_tokens=1200,
+            )
+            paragraphs = [
+                str(x).strip() for x in (got.get("paragraphs") or []) if str(x).strip()
+            ]
+            verdict = lint.check_paragraphs(paragraphs, vocabulary)
+            if verdict["ok"]:
+                return {"paragraphs": paragraphs}
+            # a word the book does not have, in a sentence a student is meant to
+            # learn from: ask again rather than print it
+            calls[-1]["rejected"] = verdict["bad"]
+        return {"paragraphs": []}
+
+    topics, paragraph_calls = extract.chapter_blocks(
+        title=title_ar,
+        pages=pages_text,
+        page_start=page_start,
+        page_end=page_end,
+        segments=segments,
+        model=model,
+        brief=brief,
+        max_topics=max_topics,
+        reuse_book_prose=reuse_book_prose,
+    )
+
+    questions: list[dict] = []
+    want = int(brief.get("questions_per_chapter") or 0)
+    if page_budget and not want:
+        # the budget decides how much a chapter carries, not the source's length
+        want = extract.plan_for_budget(page_budget, len(topics))["questions"]
+    if want:
+        calls.append({"call": "questions", "topic": title_ar})
+        body = " ".join(
+            str(p)
+            for t in topics
+            for b in t["blocks"]
+            for p in (b.get("paragraphs") or [])
+        )[:8000]
+        got = llm.complete_json(
+            prompts.QUESTIONS_PROMPT.format(
+                title_ar=title_ar,
+                brief=spec.brief_text(brief),
+                body=body or title_ar,
+                questions_per_chapter=want,
+                question_types="\u060c ".join(brief.get("question_types") or ["short", "mcq"]),
+            ),
+            system=prompts.WRITE_SYSTEM,
+            max_tokens=4096,
+        )
+        for i, q in enumerate((got.get("questions") or [])[:want], 1):
+            if not isinstance(q, dict):
+                continue
+            options = [str(o) for o in (q.get("options") or [])]
+            questions.append(
+                blocks_doc.question(
+                    i,
+                    "mcq" if options else "short",
+                    str(q.get("q") or ""),
+                    options=options,
+                    answer=str(q.get("a") or ""),
+                )
+            )
+
+    answer_key = " | ".join(
+        f"({q['n']}: {q['answer'][:60]})" for q in questions if q.get("answer")
+    )
+    chapter = blocks_doc.chapter(
+        n,
+        title_ar,
+        topics,
+        page_start=page_start,
+        page_end=page_end,
+        questions=questions,
+        answer_key=answer_key,
+    )
+    return {
+        "chapter": chapter,
+        "calls": calls,
+        "call_count": len(calls),
+        "paragraph_calls": paragraph_calls,
+        "extracted_topics": sum(
+            1 for t in topics if any(b.get("source") == "extract" for b in t["blocks"])
+        ),
+        "topics": len(topics),
+    }

@@ -17,6 +17,8 @@ The rules that matter here, and why they are here rather than in the router:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import uuid
 
 from sqlalchemy import select
@@ -159,22 +161,128 @@ def _requeue_privileged(job_id: uuid.UUID) -> None:
         session.close()
 
 
-def ready_for(db: Session, document_id: uuid.UUID) -> tuple[int, bool]:
-    """How many chapters are readable, and whether a whole-book row exists.
+@dataclass
+class BookletProgress:
+    """What the library row knows about a document's booklet, derived from the
+    job rows and never stored beside them."""
 
-    One query, because the library list needs this for every book on the shelf
-    and a client on a metered connection should not ask per book.
+    chapters_ready: int = 0
+    has_booklet: bool = False
+    chapters_planned: int | None = None
+    page_budget: int | None = None
+    chapters: list[dict] = field(default_factory=list)
+
+
+def shelf_progress(
+    db: Session, document_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, BookletProgress]:
+    """Booklet state for a whole shelf, in one query.
+
+    `ready_for` was written for one book and called once per book by the list,
+    which is the shape that costs a query per row: twenty books on the shelf was
+    sixty statements for one screen. Every document asked for is present in the
+    result, so a caller never has to tell "not asked" from "nothing ready".
+
+    Chapters are counted from two places on purpose. A whole-book job keeps its
+    chapters in `result.chapters` as it writes them, one checkpoint per chapter,
+    and only writes their own rows when it finishes. Reading the rows alone makes
+    a job that died at chapter six of nine look like a job that never started,
+    which is the state these numbers exist to show. `jsonb_array_length` keeps the
+    chapter text out of the query: the count is what is needed, not the content.
+
+    The per-chapter status is the job row's own status, so nothing here can lag
+    the write that produced the chapter.
     """
-    from sqlalchemy import func
+    from sqlalchemy import and_, case, func
 
+    out: dict[uuid.UUID, BookletProgress] = {d: BookletProgress() for d in document_ids}
+    if not document_ids:
+        return out
+    chapters_in_result = case(
+        (
+            and_(
+                BookletJob.chapter_n.is_(None),
+                func.jsonb_typeof(BookletJob.result["chapters"]) == "array",
+            ),
+            func.jsonb_array_length(BookletJob.result["chapters"]),
+        ),
+        else_=0,
+    )
     rows = db.execute(
-        select(BookletJob.chapter_n, func.count(BookletJob.id))
-        .where(BookletJob.document_id == document_id, BookletJob.status == "done")
-        .group_by(BookletJob.chapter_n)
+        select(
+            BookletJob.document_id,
+            BookletJob.chapter_n,
+            BookletJob.status,
+            BookletJob.code,
+            BookletJob.pages,
+            BookletJob.updated_at,
+            BookletJob.chapters_planned,
+            BookletJob.page_budget,
+            chapters_in_result,
+        ).where(BookletJob.document_id.in_(document_ids))
     ).all()
-    chapters = sum(count for chapter_n, count in rows if chapter_n is not None)
-    has_booklet = any(chapter_n is None for chapter_n, _ in rows)
-    return chapters, has_booklet
+
+    for (document_id, chapter_n, status, code, pages, updated_at,
+         planned, budget, in_result) in rows:
+        progress = out.get(document_id)
+        if progress is None:
+            continue
+        if chapter_n is None:
+            if status == "done":
+                progress.has_booklet = True
+            if planned:
+                progress.chapters_planned = max(progress.chapters_planned or 0, int(planned))
+            if budget:
+                progress.page_budget = max(progress.page_budget or 0, int(budget))
+            # The checkpoints are chapters that exist and are readable even though
+            # their own rows have not been written yet.
+            known = {c["n"] for c in progress.chapters}
+            for n in range(1, int(in_result or 0) + 1):
+                if n not in known:
+                    progress.chapters.append(
+                        {"n": n, "status": "done", "code": None, "pages": None,
+                         "updated_at": updated_at, "retryable": False}
+                    )
+        else:
+            progress.chapters.append(
+                {"n": int(chapter_n), "status": status, "code": code,
+                 "pages": pages, "updated_at": updated_at,
+                 # Only a spent quota refills by itself. `no_text` needs a better
+                 # upload, `blocked` is usually our bug, `model` needs a different
+                 # strategy - none of those is a phone's decision to make.
+                 "retryable": code == "quota"}
+            )
+
+    for progress in out.values():
+        # A chapter that has both a checkpoint and a row is one chapter: keep the
+        # row, because it carries the status, the code and the page count.
+        by_n: dict[int, dict] = {}
+        for chapter in sorted(progress.chapters, key=lambda c: c["n"]):
+            by_n[chapter["n"]] = chapter
+        progress.chapters = [by_n[n] for n in sorted(by_n)]
+        progress.chapters_ready = sum(1 for c in progress.chapters if c["status"] == "done")
+        if progress.chapters_planned is None and progress.chapters:
+            # No plan was ever recorded: say so rather than guessing the total.
+            progress.chapters_planned = None
+    return out
+
+
+def ready_for(db: Session, document_id: uuid.UUID) -> tuple[int, bool]:
+    """How many chapters are readable, and whether a whole-book PDF exists."""
+    progress = shelf_progress(db, [document_id]).get(document_id)
+    if progress is None:
+        return 0, False
+    return progress.chapters_ready, progress.has_booklet
+
+
+def ready_for_many(
+    db: Session, document_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, tuple[int, bool]]:
+    """The same two numbers for a whole shelf, from the one query."""
+    return {
+        document_id: (p.chapters_ready, p.has_booklet)
+        for document_id, p in shelf_progress(db, document_ids).items()
+    }
 
 
 def chapter_payload(job: BookletJob, document_id: uuid.UUID) -> dict | None:

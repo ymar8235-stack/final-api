@@ -33,6 +33,22 @@ class JobOut(BaseModel):
     error: str | None = None
 
 
+class ChapterProgressOut(BaseModel):
+    """One chapter of a booklet, projected from its job row."""
+
+    n: int
+    status: str
+    # Why it failed, when it failed: no_text, blocked, quota or model.
+    code: str | None = None
+    pages: int | None = None
+    updated_at: datetime | None = None
+    # The client acts on this: a chapter that ran out of provider quota is the one
+    # case that is always safe to retry unattended, because the bucket refills on
+    # its own. Every other code means a retry either cannot help or should be our
+    # decision, not the phone's.
+    retryable: bool = False
+
+
 class DocumentOut(BaseModel):
     id: uuid.UUID
     blob_id: uuid.UUID
@@ -49,6 +65,15 @@ class DocumentOut(BaseModel):
     # the transient state while a book job runs.
     chapters_ready: int = 0
     has_booklet: bool = False
+    # How many chapters the booklet will have and what each may spend on pages.
+    # Both are null until the planner has decided, and null means "not decided
+    # yet", never "unlimited".
+    chapters_planned: int | None = None
+    page_budget: int | None = None
+    # Every chapter the document has, including the ones written as checkpoints by
+    # a whole-book job that has not finished: that is what tells a partial booklet
+    # from a complete one, and what a resume reads.
+    chapters: list[ChapterProgressOut] = []
     quality: QualityOut | None = None
     job: JobOut | None = None
     created_at: datetime
@@ -120,6 +145,10 @@ class SegmentOut(BaseModel):
     # PDF points, origin top-left, page coordinates. The client cuts a crop from
     # this when we will not state a number ourselves.
     crop_bbox: list[float] | None = None
+    # The durable anchor for a citation: `id` is not stable across a re-ingest,
+    # this is. A client that stores it can be re-pointed at the new row, and
+    # "did this passage change?" is a comparison of two hashes.
+    content_hash: str | None = None
     # Null when the extractor gave no block structure. A client groups evidence
     # on this, so null must not be normalised to an empty string.
     block_id: str | None = None
@@ -138,6 +167,7 @@ class SegmentOut(BaseModel):
             bbox=list(row.bbox) if row.bbox else None,
             crop_bbox=list(row.crop_bbox) if row.crop_bbox else None,
             block_id=row.block_id,
+            content_hash=row.content_hash,
             table=TableOut(**row.table_data) if row.table_data else None,
         )
 
