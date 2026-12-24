@@ -347,9 +347,24 @@ def write_chapter(
     if not chapter.get("title_en"):
         chapter["title_en"] = _clean_english_titles(chapters_en, n)
 
+    # A repeated question is removed before anything else looks at the chapter:
+    # keeping the first copy is the whole fix, and it is deterministic.
+    chapter, duplicates = verify.drop_duplicates(chapter)
     report = verify.verify_chapter(
         chapter, pages_text=pages_map, source_pages=page_end, brief=brief
     )
+    if duplicates:
+        report.setdefault("warnings", []).extend(
+            {
+                "code": "duplicate",
+                "where": f"{d['list']}[{d['index']}]",
+                "detail": f"متكرر وشال نفسه: {d['text']}",
+                "fix": "النسخة الأولى هي اللي فضلت",
+                "severity": "warn",
+            }
+            for d in duplicates
+        )
+        report["duplicates_removed"] = len(duplicates)
     repairs = 0
     while not report["ok"] and repairs < max_repairs:
         repairs += 1
@@ -372,6 +387,28 @@ def write_chapter(
         chapter.setdefault("title_ar", title_ar)
         report = verify.verify_chapter(
             chapter, pages_text=pages_map, source_pages=page_end, brief=brief
+        )
+
+    # A blocking failure that survived the whole-chapter rewrite gets one
+    # targeted chance: only the items that failed, in a call whose output is a
+    # few hundred tokens.
+    #
+    # This is not a second opinion, it is a fix for a broken repair. The
+    # whole-chapter rewrite asks for the entire chapter JSON at once, and that is
+    # the exact shape that truncated every time on these models: the profile caps
+    # glm at 3,500 output tokens and qwen at 4,000, and a chapter with three
+    # sections and ten questions does not fit. A repair that truncates is not a
+    # repair, and the chapter was being dropped after a call that could never have
+    # worked.
+    if not report["ok"] and report.get("blocking"):
+        chapter, report = _repair_blocking_items(
+            chapter,
+            report,
+            title_ar=title_ar,
+            text=text,
+            pages_map=pages_map,
+            source_pages=page_end,
+            brief=brief,
         )
 
     # Readability is repaired, never a veto. One section goes back with the
@@ -400,6 +437,103 @@ def write_chapter(
 # verifier flags sections, and a chapter has a handful; a cap keeps a pathological
 # chapter from spending its budget on prose.
 MAX_READABILITY_FIXES = 4
+
+
+# The lists whose items can be repaired one at a time. Sections are not here:
+# their failures are usually a claim inside the explanation, and that is what the
+# section-level readability repair already rewrites.
+ITEM_LISTS = ("questions", "points", "definitions")
+
+
+def _repair_blocking_items(
+    chapter: dict,
+    report: dict,
+    *,
+    title_ar: str,
+    text: str,
+    pages_map: dict[int, str],
+    source_pages: int,
+    brief: dict,
+) -> tuple[dict, dict]:
+    """Repair only the questions, points and definitions the verifier refused.
+
+    One call per list, carrying the failing items with the reason each one failed
+    and the chapter's own text, so the model corrects a figure or a page against
+    the book instead of rewriting a chapter it cannot fit in its output budget.
+    """
+    blocking = report.get("blocking") or []
+    groups: dict[str, set[int]] = {}
+    for failure in blocking:
+        match = re.match(r"^(questions|points|definitions)\[(\d+)\]", str(failure.get("where")))
+        if match and match.group(1) in ITEM_LISTS:
+            groups.setdefault(match.group(1), set()).add(int(match.group(2)))
+    if not groups:
+        return chapter, report
+
+    before = copy.deepcopy(chapter)
+    for name, indices in groups.items():
+        items = chapter.get(name) or []
+        payload = []
+        for index in sorted(indices):
+            if index >= len(items) or not isinstance(items[index], dict):
+                continue
+            payload.append(
+                {
+                    "index": index,
+                    "item": items[index],
+                    "failures": [
+                        f"{f.get('detail')} → {f.get('fix')}"
+                        for f in blocking
+                        if str(f.get("where", "")).startswith(f"{name}[{index}]")
+                    ],
+                }
+            )
+        if not payload:
+            continue
+        try:
+            got = llm.complete_json(
+                prompts.ITEM_FIX_PROMPT.format(
+                    title_ar=title_ar,
+                    items=_compact(payload, limit=6000),
+                    chapter_text=text,
+                ),
+                system=prompts.ITEM_FIX_SYSTEM,
+                max_tokens=2000,
+            )
+        except (llm.LLMError, llm.LLMNotConfigured):
+            return chapter, report
+        for entry in got.get("items") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                index = int(entry.get("index"))
+            except (TypeError, ValueError):
+                continue
+            item = entry.get("item")
+            if 0 <= index < len(items) and isinstance(item, dict) and item:
+                items[index] = item
+        chapter[name] = items
+
+    report = verify.verify_chapter(
+        chapter, pages_text=pages_map, source_pages=source_pages, brief=brief
+    )
+    # Same rule as the readability rewrite: a repair must never make the chapter
+    # worse than it was. A fixed question that introduced a new unsupported figure
+    # is thrown away.
+    before_blocking = {(f.get("code"), f.get("where")) for f in blocking}
+    new_blocking = {
+        (f.get("code"), f.get("where"))
+        for f in (report.get("blocking") or [])
+        if (f.get("code"), f.get("where")) not in before_blocking
+    }
+    if len(report.get("blocking") or []) > len(blocking) or new_blocking:
+        reverted = verify.verify_chapter(
+            before, pages_text=pages_map, source_pages=source_pages, brief=brief
+        )
+        reverted["items_reverted"] = sorted(new_blocking)[:5]
+        return before, reverted
+    report["items_fixed"] = sum(len(v) for v in groups.values())
+    return chapter, report
 
 
 def _repair_readability(
@@ -696,6 +830,7 @@ def build_booklet(
             "failures": sum(len(r["failures"]) for r in reports),
             "warnings": sum(len(r.get("warnings") or []) for r in reports),
             "readability_fixed": sum(int(r.get("readability_fixed") or 0) for r in reports),
+            "duplicates_removed": sum(int(r.get("duplicates_removed") or 0) for r in reports),
             "dropped": dropped,
             "provider": llm.provider_label(),
         },

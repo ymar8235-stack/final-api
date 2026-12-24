@@ -31,6 +31,22 @@ from app.modules.library.models import BookletJob
 router = APIRouter(prefix="/ops", tags=["ops"])
 
 
+def _draft_text(result: dict):
+    """The chapter as it was written, whichever key the worker managed to fill."""
+    for key in ("chapter", "chapters"):
+        if result.get(key):
+            return result[key]
+    drafts = result.get("drafts") or {}
+    if not isinstance(drafts, dict) or not drafts:
+        return None
+    # the lowest chapter number with a draft: a job writes one chapter at a time
+    for chapter_n in sorted(drafts, key=lambda k: (len(str(k)), str(k))):
+        draft = drafts[chapter_n]
+        if isinstance(draft, dict) and (draft.get("sections") or draft.get("intro")):
+            return draft
+    return None
+
+
 def _authorised(key: str) -> bool:
     expected = (get_settings().booklet_ops_key or "").strip()
     if not expected or not key:
@@ -70,7 +86,10 @@ def booklet_job_detail(
         "verification": result.get("verification"),
         # the text itself, not a summary of it. A failed job's writing is the one
         # thing an operator most needs to read, and a list of chapter numbers is
-        # not that.
-        "draft_text": result.get("chapters"),
+        # not that. A chapter that never passed the verifier has no `chapters`
+        # entry at all — its writing lives in the per-section drafts — so the
+        # drafts are the fallback, and without them a dropped chapter reads as an
+        # empty job.
+        "draft_text": _draft_text(result),
         "drafts": result.get("drafts") or {},
     }

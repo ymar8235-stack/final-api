@@ -31,19 +31,31 @@ AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 MAX_MEAN_SENTENCE = 18     # words per sentence, averaged over one section
 MAX_UNDEFINED_TERMS = 4    # technical terms used before the chapter defines them
 
-# Which failures stop a chapter from shipping, and which only ask for a rewrite.
+# Which failures stop a chapter from shipping, which ask for a fix, and which are
+# only recorded.
 #
-# A grounding failure is a claim the book does not carry: the content does not
-# ship, because shipping it breaks the one promise the product makes. A
-# readability failure is a style defect. It is repaired, and if the repair does
-# not take, the chapter still ships with the defect named in `warnings`.
+# **block** — the content is unsupported: a page that does not exist, a quotation
+# the book does not contain, a figure the cited page does not carry. This is the
+# promise the product makes, so it is the one thing allowed to drop a chapter.
 #
-# That split is not a matter of taste. Dropping a chapter over a 37-word sentence
-# produced a booklet whose cover read «الفصول: ٠» — a document that looks like a
-# deliverable and contains nothing. One long sentence is worth infinitely more to
-# a student than that.
+# **fix** — a structural defect in our own output: a thin intro, a question with
+# no answer, fewer questions than the student asked for. Worth a repair, never
+# the student's loss.
+#
+# **warn** — a style or tidiness defect: a long sentence, a repeated question.
+# Readability is rewritten section by section; a duplicate is removed
+# deterministically, keeping the first occurrence. Neither ever drops a chapter.
+#
+# This split exists because the alternative shipped a booklet whose cover read
+# «الفصول: ٠»: the only chapter was dropped over a long sentence, and then over two
+# repeated questions out of fifteen. Fifteen questions with two repeats is a
+# chapter a student can study from; zero questions is not.
 GROUNDING_CODES = frozenset({"page_range", "quote", "number"})
-ADVISORY_CODES = frozenset({"readability"})
+STRUCTURAL_CODES = frozenset({"empty", "length", "brief"})
+ADVISORY_CODES = frozenset({"readability", "duplicate"})
+SEVERITY = {**{c: "block" for c in GROUNDING_CODES},
+            **{c: "fix" for c in STRUCTURAL_CODES},
+            **{c: "warn" for c in ADVISORY_CODES}}
 _DIACRITICS = re.compile(r"[\u064B-\u0652\u0670\u0640]")
 _NON_WORD = re.compile(r"[^\w\u0621-\u064A]+", re.UNICODE)
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
@@ -91,7 +103,7 @@ def verify_chapter(
     failures: list[dict] = []
 
     def fail(code: str, where: str, detail: str, fix: str) -> None:
-        severity = "warn" if code in ADVISORY_CODES else "block"
+        severity = SEVERITY.get(code, "block")
         failures.append(
             {"code": code, "where": where, "detail": detail, "fix": fix, "severity": severity}
         )
@@ -208,6 +220,7 @@ def verify_chapter(
             )
 
     blocking = [f for f in failures if f.get("severity") == "block"]
+    fixable = [f for f in failures if f.get("severity") in ("block", "fix")]
     warnings = [f for f in failures if f.get("severity") == "warn"]
     return {
         # `ok` is about what may ship, not about what is perfect
@@ -215,6 +228,7 @@ def verify_chapter(
         "chapter": chapter.get("n"),
         "failures": failures,
         "blocking": blocking,
+        "fixable": fixable,
         "warnings": warnings,
         "checked": {
             "pages": len(range(start, end + 1)),
@@ -267,11 +281,12 @@ def _walk_pages(value, path="") -> list[tuple[str, object]]:
 def repair_prompt_failures(report: dict, limit: int = 12, blocking_only: bool = False) -> str:
     """The failures as a numbered list the writer can act on, in Arabic.
 
-    `blocking_only` leaves the advisory ones out: readability has its own,
-    cheaper repair on the section that failed, and mixing the two sends the whole
-    chapter back for a rewrite when one paragraph needed shorter sentences.
+    `blocking_only` leaves the advisory ones out: it means "everything worth a
+    repair", which is the grounding failures and the structural ones, and not the
+    style notes. Mixing a long sentence into a whole-chapter rewrite sends the
+    chapter back for prose when one paragraph needed it.
     """
-    source = report.get("blocking") if blocking_only else report.get("failures")
+    source = report.get("fixable") if blocking_only else report.get("failures")
     lines = []
     for i, f in enumerate((source or [])[:limit], 1):
         lines.append(f"{i}. [{f['code']}] {f['where']}: {f['detail']} → {f['fix']}")
@@ -304,3 +319,30 @@ def verify_booklet(model: dict, *, pages_text_by_chapter: dict[int, dict[int, st
         "blocking": sum(len(r.get("blocking") or []) for r in reports),
         "warnings": sum(len(r.get("warnings") or []) for r in reports),
     }
+
+
+def drop_duplicates(chapter: dict) -> tuple[dict, list[dict]]:
+    """Remove repeated questions and points, keeping the first of each.
+
+    A duplicate is our own defect and it is fixed by deleting the second copy, not
+    by asking a model to rewrite and not by discarding the chapter. The removal is
+    deterministic, costs nothing, and is recorded so the booklet can say what it
+    did. Returns the chapter and what was removed.
+    """
+    removed: list[dict] = []
+    for name, key in (("questions", "q"), ("points", "text")):
+        items = chapter.get(name) or []
+        if not isinstance(items, list):
+            continue
+        seen: set[str] = set()
+        kept = []
+        for index, item in enumerate(items):
+            marker = normalize(str(item.get(key) or "")) if isinstance(item, dict) else ""
+            if marker and marker in seen:
+                removed.append({"list": name, "index": index, "text": str(item.get(key) or "")[:120]})
+                continue
+            if marker:
+                seen.add(marker)
+            kept.append(item)
+        chapter[name] = kept
+    return chapter, removed

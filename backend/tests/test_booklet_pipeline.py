@@ -120,33 +120,44 @@ def test_a_grounded_chapter_passes():
 
 
 @pytest.mark.parametrize(
-    "overrides, code",
+    "overrides, code, severity",
     [
-        ({"sections": [{"title": "ق", "page": 999, "explanation": ["شرح"]}]}, "page_range"),
-        ({"points": [{"text": "الكتاب بيقول «جملة مش موجودة في أي صفحة» هنا.", "page": 3}]}, "quote"),
-        ({"points": [{"text": "قيمة الأصل 99999 دولار.", "page": 3}]}, "number"),
-        ({"questions": [{"q": "س؟", "a": "", "page": 4, "kind": "short"}]}, "empty"),
-        ({"intro": "سطر."}, "length"),
-        ({"sections": [{"title": "ق", "page": 3, "explanation": []}]}, "empty"),
+        # unsupported content: the promise, and the only thing that drops a chapter
+        ({"sections": [{"title": "ق", "page": 999, "explanation": ["شرح"]}]}, "page_range", "block"),
+        ({"points": [{"text": "الكتاب بيقول «جملة مش موجودة في أي صفحة» هنا.", "page": 3}]}, "quote", "block"),
+        ({"points": [{"text": "قيمة الأصل 99999 دولار.", "page": 3}]}, "number", "block"),
+        # our own defects: worth a repair, never the student's loss
+        ({"questions": [{"q": "س؟", "a": "", "page": 4, "kind": "short"}]}, "empty", "fix"),
+        ({"intro": "سطر."}, "length", "fix"),
+        ({"sections": [{"title": "ق", "page": 3, "explanation": []}]}, "empty", "fix"),
     ],
 )
-def test_the_verifier_catches_what_a_writer_gets_wrong(overrides, code):
+def test_the_verifier_catches_what_a_writer_gets_wrong(overrides, code, severity):
     chapter = written_chapter(**overrides)
     report = booklet_verify.verify_chapter(
         chapter, pages_text=PAGES, source_pages=1008,
         brief=booklet_spec.normalize({"questions_per_chapter": 0}),
     )
-    assert not report["ok"]
     assert code in {f["code"] for f in report["failures"]}
+    assert code in {f["code"] for f in report["failures"] if f["severity"] == severity}
+    if severity == "block":
+        assert not report["ok"], "unsupported content must not ship"
+    else:
+        assert report["ok"], "our own defect must not cost the chapter"
 
 
-def test_a_repeated_question_is_caught():
+def test_a_repeated_question_is_caught_and_then_removed():
+    """Two repeats out of fifteen is a defect you fix by deleting the second."""
     q = {"q": "نفس السؤال؟", "a": "نفس الإجابة.", "page": 4, "kind": "short"}
+    chapter = written_chapter(questions=[q, dict(q)])
     report = booklet_verify.verify_chapter(
-        written_chapter(questions=[q, dict(q)]), pages_text=PAGES, source_pages=1008,
+        chapter, pages_text=PAGES, source_pages=1008,
         brief=booklet_spec.normalize({"questions_per_chapter": 0}),
     )
     assert "duplicate" in {f["code"] for f in report["failures"]}
+    assert report["ok"], "a duplicate question must not drop a chapter"
+    kept, removed = booklet_verify.drop_duplicates(chapter)
+    assert len(kept["questions"]) == 1 and removed[0]["index"] == 1
 
 
 def test_repair_prompt_names_the_fix_not_just_the_failure():
@@ -453,3 +464,55 @@ def test_a_rewrite_that_invents_a_number_never_costs_the_chapter(monkeypatch):
     assert model["chapters"], "a bad rewrite must not drop the chapter"
     assert model["verification"]["ok"]
     assert model["chapters"][0]["sections"][0]["explanation"] == LONG_SENTENCES
+
+
+def test_a_bad_question_is_fixed_item_by_item_not_by_rewriting_the_chapter(monkeypatch):
+    """The whole-chapter repair cannot fit in the model's output budget; the
+    items can. A question with a figure the book does not carry is corrected in a
+    small call and the chapter ships."""
+    from final_engine import booklet_agent
+
+    broken = written_chapter(questions=[
+        {"q": "كام قيمة الأصل في الميزانية؟", "a": "قيمته 99999 دولار.", "page": 3, "kind": "short"},
+        {"q": "إيه الرصيد الطبيعي للأصول؟", "a": "مدين.", "page": 4, "kind": "short"},
+    ])
+    fixed_items = {"items": [
+        {"index": 0, "item": {"q": "كام قيمة الأصل في الميزانية؟", "a": "قيمته في الميزانية.",
+                              "page": 3, "kind": "short"}},
+    ]}
+    calls = {"item": 0}
+
+    def fake(prompt, **kwargs):
+        if "خطّط فصل" in prompt:
+            return {"thesis": "المحاسبة بتسجل وبتفسر.", "topics": [
+                {"id": "t1", "title": "المحاسبة لغة الأعمال", "pages": [3], "importance": "core"},
+                {"id": "t2", "title": "الرصيد الطبيعي", "pages": [4], "importance": "core"},
+                {"id": "t3", "title": "الاعتراف بالإيراد", "pages": [4], "importance": "supporting"}],
+                "page_budget": {"t1": 4, "t2": 3, "t3": 3}, "assessment_focus": ["t1"],
+                "unanswerable": []}
+        if "اقرا الفصل كله" in prompt:
+            return {"title_ar": "فصل", "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 3}]}
+        if "اكتب قسم واحد" in prompt:
+            return dict(broken["sections"][0])
+        if "اكتب مقدمة فصل" in prompt:
+            return {"intro": broken["intro"], "points": broken["points"],
+                    "definitions": broken.get("definitions") or []}
+        if "اكتب أسئلة فصل" in prompt:
+            return {"questions": broken["questions"]}
+        if "رفضها المراجع" in prompt:
+            calls["item"] += 1
+            return fixed_items
+        # the whole-chapter rewrite: it comes back broken, as it does in production
+        return dict(broken)
+
+    from final_engine import llm
+    monkeypatch.setattr(llm, "complete_json", fake)
+    monkeypatch.setattr(llm, "configured", lambda: True)
+
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+    )
+    assert calls["item"] == 1
+    assert model["chapters"], "a bad question must not cost the chapter"
+    assert model["chapters"][0]["questions"][0]["a"] == "قيمته في الميزانية."

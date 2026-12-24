@@ -94,3 +94,18 @@ def test_the_call_log_records_every_attempt(monkeypatch, tmp_path):
         assert llm.calls()[-1]["model"] == "m"
     finally:
         llm.start_calls()  # reset
+
+
+def test_draft_text_falls_back_to_the_per_section_drafts():
+    """A dropped chapter has no `chapters` entry; its writing is in the drafts.
+
+    Without this fallback a job that wrote three sections read as an empty job,
+    which is what made tonight's diagnosis take an extra round trip.
+    """
+    from app.modules.ops.router import _draft_text
+
+    assert _draft_text({"chapter": {"n": 1}}) == {"n": 1}
+    assert _draft_text({"chapters": [{"n": 1}]}) == [{"n": 1}]
+    drafts = {"1": {"sections": [{"title": "ق"}], "intro": "مقدمة", "questions": []}}
+    assert _draft_text({"drafts": drafts})["intro"] == "مقدمة"
+    assert _draft_text({}) is None

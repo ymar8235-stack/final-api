@@ -263,7 +263,7 @@ def _fail(job_id: uuid.UUID, message: str, detail: str | None = None) -> None:
                 "msg": message,
                 "result": json.dumps(
                     {
-                        "error_detail": (detail or "")[-2000:],
+                        "error_detail": (detail or "")[-8000:],
                         # what each model did, so the failure is readable from the
                         # row instead of from a log somebody else has to open
                         "calls": _calls_today(),
@@ -510,7 +510,7 @@ def _build(job_id: uuid.UUID) -> None:
             json.dumps(
                 {"dropped": getattr(exc, "dropped", []), "calls": _calls_today()},
                 ensure_ascii=False,
-            )[:2000],
+            )[:8000],
         )
         return
     except llm.LLMBudgetExhausted as exc:

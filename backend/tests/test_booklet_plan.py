@@ -168,6 +168,10 @@ def test_the_blocking_repair_does_not_carry_the_readability_ones():
             {"code": "readability", "where": "sections[1]", "detail": "جملة طويلة", "fix": "قسّم", "severity": "warn"},
         ],
         "blocking": [{"code": "number", "where": "points[0]", "detail": "رقم", "fix": "صلّح", "severity": "block"}],
+        "fixable": [
+            {"code": "number", "where": "points[0]", "detail": "رقم", "fix": "صلّح", "severity": "block"},
+            {"code": "length", "where": "intro", "detail": "قصيرة", "fix": "طوّل", "severity": "fix"},
+        ],
     }
     text = verify.repair_prompt_failures(report, blocking_only=True)
     assert "number" in text and "readability" not in text
