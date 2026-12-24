@@ -886,11 +886,52 @@ def resolve_chapter_spans(segments: list[dict], *, title_ar: str = "") -> list[d
     return spans
 
 
+# Words a question needs that a textbook's body may never print. Kept short and
+# deliberately boring: every one is an instruction or an interrogative, and none
+# of them can hide a corrupted word.
+_ASKING_WORDS = {
+    "ما", "ماذا", "لماذا", "كيف", "متى", "أين", "من", "أي", "هل", "إلى", "عن",
+    "في", "على", "أن", "إن", "التي", "الذي", "هو", "هي", "بين", "اذكر", "اشرح",
+    "عرّف", "عرف", "قارن", "وضح", "احسب", "اذكر", "عدد", "أكمل", "اختر", "صح",
+    "خطأ", "حسب", "ورد", "وردت", "المذكورة", "التالية", "التالي", "مما", "يلي",
+}
+
+
+_HARAKAT = None
+
+
+def _word_key(word: str) -> str:
+    """A word reduced to the part a shaper cannot change."""
+    global _HARAKAT
+    if _HARAKAT is None:
+        import re as _re
+
+        _HARAKAT = _re.compile(r"[\u064b-\u0652\u0670\u0653-\u0655\u06d6-\u06ed]")
+    return (
+        _HARAKAT.sub("", str(word))
+        .replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+        .replace("ى", "ي").replace("ة", "ه")
+        .replace("\u0640", "")
+    )
+
+
+def source_words(text: str) -> set[str]:
+    """Every word the book itself prints, as a set of normalised keys."""
+    import re as _re
+
+    return {
+        _word_key(w)
+        for w in _re.findall(r"[\u0621-\u064A]+", text or "")
+        if len(w) > 2
+    }
+
+
 def question_problem(
     stem: str,
     page,
     page_start: int | None,
     page_end: int | None,
+    words: set[str] | None = None,
 ) -> str | None:
     """Why this question must not be printed, or None when it may be.
 
@@ -916,7 +957,57 @@ def question_problem(
     tail = stem.rstrip(" \u200f\u200e")
     if not tail.endswith(("؟", "?", ":", "\u061f")):
         return "stem does not end in a question"
+    if words:
+        # The book is the lexicon, and the test is a near miss rather than a
+        # membership test. A question's framing words - «تعريف», «الحالة» - need
+        # not appear in the body, so "unknown" alone would drop good questions.
+        # What a corrupted lift looks like is different: a word the book never
+        # prints that is one edit away from a word it does print - «منحماً» for
+        # «متهماً». That is the signature of a bad OCR pass, it needs no
+        # dictionary, and it cannot fire on a word that is simply new.
+        import re as _re
+
+        for word in _re.findall(r"[\u0621-\u064A]+", stem):
+            if len(word) <= 3 or word in _ASKING_WORDS:
+                continue
+            key = _word_key(word)
+            if key in words:
+                continue
+            near = _near_miss(key, words)
+            if near:
+                return f"«{word}» looks corrupted: the book prints «{near}»"
     return None
+
+
+def _near_miss(key: str, words: set[str]) -> str | None:
+    """The book's word this one is one edit away from, if there is one."""
+    for candidate in words:
+        if abs(len(candidate) - len(key)) > 1:
+            continue
+        if _edits_apart(key, candidate) <= 1:
+            return candidate
+    return None
+
+
+def _edits_apart(a: str, b: str) -> int:
+    """Edit distance, capped at 2 - only the answer matters, not the number."""
+    if a == b:
+        return 0
+    if abs(len(a) - len(b)) > 2:
+        return 3
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(
+                min(
+                    previous[j] + 1,
+                    current[j - 1] + 1,
+                    previous[j - 1] + (ca != cb),
+                )
+            )
+        previous = current
+    return previous[-1]
 
 
 def book_questions(
@@ -952,6 +1043,7 @@ def book_questions(
         system=prompts.WRITE_SYSTEM,
         max_tokens=4096,
     )
+    words = source_words(body)
     questions: list[dict] = []
     dropped: list[dict] = []
     for q in got.get("questions") or []:
@@ -966,7 +1058,7 @@ def book_questions(
         # model's: badly OCR'd, mirrored, or cut off mid-sentence. A question that
         # fails is dropped and the count reports the shortfall - never printed to
         # fill a number.
-        reason = question_problem(stem, page, page_start, page_end)
+        reason = question_problem(stem, page, page_start, page_end, words=words)
         if reason:
             dropped.append(
                 {

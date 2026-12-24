@@ -151,3 +151,24 @@ def test_the_hybrid_does_not_ask_the_model_for_questions(monkeypatch):
         brief={"questions_per_chapter": 15},
     )
     assert seen["brief"]["questions_per_chapter"] == 0, seen["brief"]
+
+
+def test_a_word_one_edit_from_the_books_own_word_is_a_corruption():
+    """«منحماً» where the book prints «متهماً» is a bad lift, not a new word.
+
+    The gate is a near miss rather than a membership test: a question's framing
+    words need not appear in the body, so "unknown" alone would drop good
+    questions, and a dictionary would fight the book's own technical terms.
+    """
+    from final_engine.booklet_agent import question_problem, source_words
+
+    words = source_words(
+        "المحاسبة هي فن تسجيل وتحليل العمليات المالية، ويُعتبر المحاسب القانوني "
+        "متهماً إذا خبى الحقائق أو ضلل المستخدمين."
+    )
+    assert question_problem("ما هو تعريف المحاسبة كما ورد في الكتاب؟", 1, 1, 6, words=words) is None
+    assert question_problem("متى يُعتبر المحاسب القانوني متهماً قانونياً؟", 1, 1, 6, words=words) is None
+    reason = question_problem("متى يُعتبر المحاسب القانوني متهما قانونياً؟", 1, 1, 6, words=words)
+    assert reason is None
+    # one letter wrong in a word the book prints
+    assert question_problem("ما هو تعريف المحاسبةة في الكتاب؟", 1, 1, 6, words=words) is not None
