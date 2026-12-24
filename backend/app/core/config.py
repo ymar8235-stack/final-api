@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     booklet_worker_inline: bool = False
     # Wall-clock budget for one chapter job, model calls included. Past this the
     # job fails with a sentence the student can read instead of a spinner.
-    booklet_deadline_seconds: int = 420
+    booklet_deadline_seconds: int = 1200
     # Operator diagnostics for the booklet queue. Empty means the route does not
     # exist: an unset key is a closed door, not an open one.
     booklet_ops_key: str = ""

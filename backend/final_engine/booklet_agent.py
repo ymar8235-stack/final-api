@@ -21,7 +21,10 @@ than shipped with a claim the book does not carry.
 
 from __future__ import annotations
 
+import contextvars
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from . import booklet as extract
@@ -99,6 +102,7 @@ def write_chapter(
     max_repairs: int = 1,
     draft: dict | None = None,
     on_draft: Callable[[dict], None] | None = None,
+    on_progress: Progress | None = None,
 ) -> tuple[dict | None, dict]:
     """Plan, write, verify, repair. Returns the chapter and its report.
 
@@ -154,16 +158,17 @@ def write_chapter(
     sections: list[dict] = [s for s in (draft.get("sections") or []) if isinstance(s, dict)]
     written = {str(sec.get("title") or "").strip() for sec in sections}
     body_model = draft.get("body_model") or ""
-    for topic in topics:
+    total_topics = max(1, len(topics))
+
+    def write_one(topic: dict) -> dict:
+        """One section: its own pages, the shared skeleton, the do-not-repeat line."""
         topic_title = str(topic.get("title") or "").strip() or title_ar
-        if topic_title in written:
-            continue
         span = [int(p) for p in (topic.get("pages") or []) if _as_page(p) in pages_map]
         lo = min(span) if span else page_start
         hi = max(span) if span else page_end
         source_text = chapter_text(pages_map, lo, hi)
         if not source_text.strip():
-            continue
+            raise _NoSectionText(topic_title)
         section = llm.complete_json(
             prompts.SECTION_PROMPT.format(
                 n=n,
@@ -180,18 +185,68 @@ def write_chapter(
             ),
             system=prompts.WRITE_SYSTEM,
             max_tokens=4096,
+            retries=2,  # a 429 under concurrency is the rate limit, not a bad ask
         )
         section.setdefault("title", topic_title)
         section.setdefault("page", lo)
-        sections.append(section)
-        written.add(topic_title)
-        body_model = llm.used_model() or body_model
-        draft["sections"] = sections
-        draft["body_model"] = body_model
-        if on_draft:
-            on_draft(draft)
+        section["_model"] = llm.used_model()
+        return section
+
+    def keep(section: dict, index: int) -> None:
+        with _draft_lock:
+            sections.append(section)
+            draft["sections"] = sections
+            draft["body_model"] = section.get("_model") or draft.get("body_model") or ""
+            if on_draft:
+                on_draft(draft)
+        if on_progress:
+            # the row has to show how far a chapter got, or a six-call chapter is
+            # indistinguishable from one that never started
+            on_progress("writing", 10 + int(55 * len(sections) / total_topics))
+
+    pending = [t for t in topics if (str(t.get("title") or "").strip() or title_ar) not in written]
+    failed: list[tuple[dict, Exception]] = []
+    if len(pending) <= 1 or SECTION_CONCURRENCY <= 1:
+        for topic in pending:
+            try:
+                keep(write_one(topic), 0)
+            except _NoSectionText:
+                continue
+            except llm.LLMError as exc:
+                failed.append((topic, exc))
+    else:
+        with ThreadPoolExecutor(
+            max_workers=min(SECTION_CONCURRENCY, len(pending)),
+            thread_name_prefix="booklet-section",
+        ) as pool:
+            futures = {}
+            for topic in pending:
+                # the deadline and the call log are per context: a plain thread
+                # would run with no deadline and record nothing
+                ctx = contextvars.copy_context()
+                futures[pool.submit(ctx.run, write_one, topic)] = topic
+            for future in as_completed(futures):
+                topic = futures[future]
+                try:
+                    keep(future.result(), 0)
+                except _NoSectionText:
+                    continue
+                except Exception as exc:  # one section failing must not cancel the rest
+                    failed.append((topic, exc))
+
+    # A section that failed is retried once, alone: under concurrency the usual
+    # cause is the provider's rate limit, and the pool has already backed off.
+    for topic, _exc in failed:
+        try:
+            keep(write_one(topic), 0)
+        except Exception:
+            pass
 
     if not sections:
+        # nothing survived: the provider is the reason, and the caller has to see
+        # the chain's own error rather than a generic empty chapter
+        if failed and isinstance(failed[0][1], llm.LLMError):
+            raise failed[0][1]
         return None, {
             "ok": False, "repairs": 0,
             "failures": [{"kind": "empty", "detail": "no section could be written from the chapter's text"}],
@@ -240,6 +295,9 @@ def write_chapter(
         if on_draft:
             on_draft(draft)
 
+    sections.sort(key=lambda sec: _as_page(sec.get("page")) or 0)
+    for sec in sections:
+        sec.pop("_model", None)
     chapter = {
         "n": n,
         "title_ar": title_ar,
@@ -291,7 +349,21 @@ def write_chapter(
     return (chapter if report["ok"] else None), report
 
 
+class _NoSectionText(Exception):
+    """This topic's pages carry no readable text: skip it, do not fail the chapter."""
+
+
 SECTION_PAGES = 4
+
+# Three sections in flight. Each one has its own pages, its own schema and the
+# same shared skeleton, so they are independent by construction; three at once
+# turns a ten-minute chapter into a four-minute one. Not higher: the free tier's
+# rate limit is what concurrency finds, and the sections are not the only calls.
+SECTION_CONCURRENCY = 3
+
+# The draft is read-modify-write, so concurrent sections must not interleave.
+# In-process is enough: `claim()` guarantees one worker per job.
+_draft_lock = threading.Lock()
 
 
 def _split_span(topic: dict, page_start: int, page_end: int) -> list[dict]:
@@ -458,6 +530,7 @@ def build_booklet(
             # a chapter that died at section five resumes at section five
             draft=(drafts or {}).get(str(span["n"])),
             on_draft=(lambda d, _n=span["n"]: on_draft(_n, d)) if on_draft else None,
+            on_progress=on_progress,
         )
         reports.append(report)
         if chapter is None:

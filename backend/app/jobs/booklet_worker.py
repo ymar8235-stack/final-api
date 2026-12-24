@@ -106,11 +106,13 @@ def _stale_sql() -> str:
 def deadline_seconds() -> int:
     """The one place the job's wall clock is decided.
 
-    A write can take 150s, and understand plus a repair plus the render have to
-    fit beside it: 420s is that arithmetic, not a round number. The reaper's
-    grace is derived from it here so the two cannot cross when the deadline moves.
+    Measured on a 12-page chapter: 385 seconds of model time across seven calls,
+    all of them finishing cleanly, and 420 seconds could not hold it. One chapter
+    is about ten minutes of model time, so 1,200 is that arithmetic with room for
+    a repair, and the reaper's grace is derived from it here so the two cannot
+    cross when the deadline moves.
     """
-    return int(getattr(settings, "booklet_deadline_seconds", 420) or 420)
+    return int(getattr(settings, "booklet_deadline_seconds", 1200) or 1200)
 
 
 def reap_grace_seconds(deadline: int | None = None) -> int:

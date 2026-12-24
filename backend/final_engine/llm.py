@@ -490,7 +490,7 @@ def describe_chain() -> str:
     )
 
 
-def start_deadline(seconds: int = 480) -> None:
+def start_deadline(seconds: int = 1200) -> None:
     """Bound the whole chain, not just each request."""
     _DEADLINE.set(time.time() + max(30, int(seconds)))
     _DEADLINE_SECONDS.set(int(seconds))

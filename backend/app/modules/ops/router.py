@@ -68,5 +68,9 @@ def booklet_job_detail(
         "calls": result.get("calls") or [],
         "models": result.get("models"),
         "verification": result.get("verification"),
-        "drafts": sorted((result.get("drafts") or {}).keys()),
+        # the text itself, not a summary of it. A failed job's writing is the one
+        # thing an operator most needs to read, and a list of chapter numbers is
+        # not that.
+        "draft_text": result.get("chapters"),
+        "drafts": result.get("drafts") or {},
     }

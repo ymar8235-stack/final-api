@@ -39,7 +39,9 @@ class _Job:
             {"model": "cloudflare:@cf/zai-org/glm-4.7-flash", "attempt": 1,
              "per_call": 150, "result": "timeout", "elapsed": 150.0},
         ],
-        "drafts": {"1": {"sections": []}},
+        "drafts": {"1": {"sections": [{"title": "قسم", "page": 1,
+                                       "explanation": ["شرح"]}]}},
+        "chapters": [{"n": 1, "title_ar": "فصل", "sections": []}],
     }
 
 
@@ -74,9 +76,12 @@ def test_the_right_key_returns_the_calls_and_the_raw_failure(monkeypatch):
 
     assert body["attempts"] == 1 and body["max_attempts"] == 2
     assert "empty answer" in body["error_detail"]
+    # the writing is readable from the route, which is the whole point of it
+    assert body["draft_text"][0]["n"] == 1
+    assert body["drafts"]["1"]["sections"][0]["title"] == "قسم"
     assert [c["result"] for c in body["calls"]] == ["ok", "timeout"]
     assert body["calls"][0]["neurons"] == 239
-    assert body["drafts"] == ["1"]
+    assert "1" in body["drafts"]  # the section text, not just the chapter number
 
 
 def test_the_call_log_records_every_attempt(monkeypatch, tmp_path):
