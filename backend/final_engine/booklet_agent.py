@@ -862,7 +862,26 @@ def build_booklet(
         )
     brief = spec.normalize(brief)
     pages_text = pages_from_segments(segments)
-    spans = extract.chapter_spans(segments)
+    # The book's own contents page beats a regex over headings. `chapter_spans`
+    # only recognises headings shaped «1: title», which a real Egyptian textbook
+    # does not use - it prints «الوحدة الأولى: الارتباط والانحدار» on a contents
+    # page with dot leaders - so on a 148-page book it found nothing and the
+    # whole book became one chapter. The TOC path names every chapter and gives
+    # its printed page, which is the only thing that makes a page range true.
+    from . import booklet_extract as _toc
+
+    toc_spans = _toc.chapters_from_toc(segments)
+    spans = [
+        {
+            "n": chapter["n"],
+            "title_ar": chapter["title_ar"],
+            "page": chapter["page_start"],
+            "page_end": chapter["page_end"],
+        }
+        for chapter in toc_spans
+    ]
+    if not spans:
+        spans = extract.chapter_spans(segments)
     if not spans:
         # Most Arabic textbooks will not have clean numbered headings, and a
         # student who uploads one should still get a summary of the book rather
