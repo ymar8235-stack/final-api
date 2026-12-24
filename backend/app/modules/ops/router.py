@@ -127,19 +127,16 @@ def page_segments_diagnostic(
             .order_by(Segment.order_index)
         )
     )
+    from app.modules.library.schemas import SegmentOut
+
     out = []
     for row in rows:
         try:
-            payload = {
-                "id": str(row.id),
-                "kind": row.kind,
-                "page_number": row.page_number,
-                "chars": len(row.text or ""),
-                "block_id": row.block_id,
-                "confidence": row.confidence,
-                "bbox": getattr(row, "bbox", None),
-                "table": getattr(row, "table", None),
-            }
+            # The student route builds SegmentOut.from_row and lets FastAPI
+            # validate it. Reading the columns directly proved the rows are
+            # clean, so the conversion is what has to be exercised here.
+            converted = SegmentOut.from_row(row)
+            payload = converted.model_dump(mode="json")
             out.append({"ok": True, "segment": payload})
         except Exception as exc:  # noqa: BLE001 - the point is to report it
             out.append(
