@@ -215,9 +215,19 @@ def _student_name(session: Session, profile_id: uuid.UUID) -> str:
 # ---------------------------------------------------------------------------
 
 
+class JobCancelled(Exception):
+    """The operator stopped this job. Unwind; do not requeue."""
+
+
 def _progress(job_id: uuid.UUID, *, stage: str, pct: int) -> None:
     try:
         with _session() as session:
+            row = session.execute(
+                text("SELECT status, error FROM booklet_jobs WHERE id = :id"),
+                {"id": job_id},
+            ).first()
+            if row is not None and str(row[0]) == "failed" and "اتلغت" in str(row[1] or ""):
+                raise JobCancelled(str(job_id))
             session.execute(
                 text(
                     "UPDATE booklet_jobs SET stage = :stage, progress_pct = :pct, "
@@ -537,6 +547,8 @@ def run_one() -> bool:
           flush=True)
     try:
         _build(job_id)
+    except JobCancelled:
+        print(f"booklet job {job_id} cancelled by the operator", flush=True)
     except Exception as exc:  # noqa: BLE001 - a worker must never die on one book
         # Print before anything else touches the database: if the reason this
         # blew up is a dead connection, the traceback is the only thing that

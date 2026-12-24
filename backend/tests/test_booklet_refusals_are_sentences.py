@@ -93,3 +93,20 @@ def test_regenerate_drops_the_chapter_the_last_attempt_checkpointed(client, db):
     ).one()
     assert result in ({}, None), result
     assert pages is None
+
+
+def test_an_empty_body_is_not_a_whole_book(client):
+    """Silence used to buy the most expensive run in the system."""
+    headers = _student(client, email="empty-body@example.com")
+    res = client.post(
+        "/v1/library/documents",
+        files={"file": ("كتاب.pdf", FIXTURE.read_bytes() + b"\n% empty", "application/pdf")},
+        data={"kind": "textbook", "title": "كتاب"},
+        headers=headers,
+    )
+    assert res.status_code == 202, res.text
+    document_id = res.json()["document_id"]
+
+    res = client.post(f"/v1/library/documents/{document_id}/booklet", json={}, headers=headers)
+    assert res.status_code == 422, res.text
+    assert "whole_book" in res.json()["error"]["message"]

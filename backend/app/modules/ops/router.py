@@ -95,6 +95,35 @@ def booklet_job_detail(
         "drafts": result.get("drafts") or {},
     }
 
+@router.post("/booklet/{job_id}/cancel")
+def cancel_booklet(job_id: uuid.UUID) -> dict:
+    """Stop a running booklet job at its next checkpoint.
+
+    A job that cannot be cancelled is not acceptable on a metered pool: a
+    whole-book run started by mistake had no way to be stopped from outside, and
+    the only lever left was deleting the source document. The worker reads this
+    flag between chapters and unwinds.
+    """
+    from sqlalchemy import text as sql_text
+
+    from app.core.db import _session_factory
+
+    session = _session_factory()()
+    try:
+        session.execute(
+            sql_text(
+                "UPDATE booklet_jobs SET status = 'failed', stage = 'failed', "
+                "error = :msg, updated_at = now() WHERE id = :id "
+                "AND status IN ('queued','running')"
+            ),
+            {"msg": "اتلغت بطلب من المشغّل.", "id": job_id},
+        )
+        session.commit()
+    finally:
+        session.close()
+    return {"cancelled": True, "job_id": str(job_id)}
+
+
 @router.get("/segments/{document_id}/pages/{page_number}")
 def page_segments_diagnostic(
     document_id: uuid.UUID,

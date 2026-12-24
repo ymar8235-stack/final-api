@@ -239,6 +239,12 @@ class BookletRequest(BaseModel):
     # each carrying its page, each passing the same gate the generated ones get.
     # Omitted means the writer's own questions, as shipped.
     questions: str | None = None
+    # A whole-book booklet is the most expensive operation in the system - five
+    # chapters of a real textbook, tens of thousands of tokens - and it used to be
+    # what an empty body meant. An API whose silence means "do the biggest thing"
+    # will do the biggest thing at the worst moment, and it did: a run meant for
+    # one chapter started a whole book. A whole-book request says so explicitly.
+    whole_book: bool = False
 
 
 class ChapterSectionOut(BaseModel):

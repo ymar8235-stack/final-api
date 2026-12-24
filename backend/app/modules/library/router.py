@@ -367,6 +367,12 @@ def create_booklet(
     numbers that point at pages nobody read.
     """
     document = door.get_document(db, document_id)
+    if (body is None or body.chapter is None) and not (body and body.whole_book):
+        # A missing chapter used to mean the whole book. Silence must not buy the
+        # most expensive run in the system.
+        raise ValidationFailed(
+            "حدد الفصل اللي عايزه، أو ابعت whole_book: true لو عايز المذكرة كلها."
+        )
     try:
         job, fresh = booklet_service.request(
             db,
