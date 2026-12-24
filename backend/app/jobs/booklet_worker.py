@@ -500,6 +500,19 @@ def _build(job_id: uuid.UUID) -> None:
         # The book has chapters and not this one. The student gets the list.
         _fail(job_id, str(exc), traceback.format_exc())
         return
+    except booklet_agent.NothingToShip as exc:
+        # Everything was written and everything was dropped by the verifier.
+        # The student gets a sentence; the operator gets what was dropped and
+        # what the model calls cost, which is the whole diagnosis.
+        _fail(
+            job_id,
+            str(exc),
+            json.dumps(
+                {"dropped": getattr(exc, "dropped", []), "calls": _calls_today()},
+                ensure_ascii=False,
+            )[:2000],
+        )
+        return
     except llm.LLMBudgetExhausted as exc:
         # The free allowance for today is gone. The student gets a sentence
         # about tomorrow, not a stack trace about quota.
@@ -550,6 +563,7 @@ def _build(job_id: uuid.UUID) -> None:
 def _finish(plan: _Plan, model: dict, data: bytes, sha: str, key: str,
             rendered: dict, copies: list[dict]) -> None:
     pages = _pdf_pages(data)
+    chapters = [c for c in (model.get("chapters") or []) if isinstance(c, dict)]
     result = {
         "pages": pages,
         "byte_size": len(data),
@@ -559,9 +573,19 @@ def _finish(plan: _Plan, model: dict, data: bytes, sha: str, key: str,
         "render_engine": rendered.get("engine"),
         "page_fills": rendered.get("fills"),
         "gap_mm": rendered.get("gap_mm"),
-        "models": sorted({c.get("model") for c in (model.get("chapters") or []) if c.get("model")}),
+        "models": sorted({c.get("model") for c in chapters if c.get("model")}),
+        # The call log belongs on the row of a finished job too. A job that
+        # succeeded is exactly when somebody asks what it cost.
+        "calls": _calls_today(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if chapters:
+        # `chapters` is what a retry resumes from and what the ops route shows as
+        # draft_text; `chapter` is what the app reads for a one-chapter booklet.
+        # Both, because the app and the operator look at different keys.
+        result["chapters"] = chapters
+    if plan.chapter_n is not None and chapters:
+        result["chapter"] = chapters[0]
     with _session() as session:
         job = session.scalar(select(BookletJob).where(BookletJob.id == plan.job_id))
         if job is None:
@@ -575,7 +599,11 @@ def _finish(plan: _Plan, model: dict, data: bytes, sha: str, key: str,
         job.stage = "done"
         job.progress_pct = 100
         job.error = None
-        job.result = result
+        # Merged, not replaced. The chapter checkpoints written while the build
+        # was running are the only copy of the text if this job is asked for its
+        # chapter later, and replacing the column here is how a finished chapter
+        # came back as «this job has no chapter content stored».
+        job.result = {**(job.result or {}), **result}
         if copies:
             document = session.scalar(select(Document).where(Document.id == plan.document_id))
             if document is not None:

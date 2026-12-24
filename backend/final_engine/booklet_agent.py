@@ -51,6 +51,33 @@ class NoSuchChapter(ValueError):
         names = "، ".join(str(n) for n in available)
         super().__init__(f"الكتاب ده فيه فصول {names}، مفيش فصل {wanted}.")
 
+
+class NothingToShip(RuntimeError):
+    """Every chapter was dropped, so there is no booklet to print.
+
+    This exists because of a real failure: the only chapter was dropped for a
+    long sentence, and the job still ended `done` with a PDF that was a cover
+    page reading «الفصول: ٠». A document that looks like a deliverable and
+    contains nothing is the worst outcome available, worse than an error, because
+    the student has to open it to find out.
+
+    The sentence is the student's, in Arabic, and it says what happened without
+    blaming him.
+    """
+
+    def __init__(self, dropped: list[dict]):
+        self.dropped = dropped or []
+        reasons = "، ".join(
+            f"فصل {d.get('n')}: {d.get('reason') or 'ما عدّاش التحقق'}"
+            for d in self.dropped[:3]
+            if isinstance(d, dict)
+        )
+        super().__init__(
+            "الكتاب اتقرا، بس مفيش فصل عدّى مراجعة المحتوى فمافيش مذكرة تتعرض. "
+            f"السبب: {reasons or 'مفيش نص كفاية في الكتاب'}. "
+            "جرّب تاني، ولو حصل نفس الحاجة ارفع نسخة أوضح من الكتاب."
+        )
+
 # How much of a chapter goes into one prompt. Gemini Flash handles far more, but
 # a smaller, well-marked window keeps the model's attention on the page it is
 # citing instead of the middle of a 200-page chapter.
@@ -328,7 +355,10 @@ def write_chapter(
         try:
             chapter = llm.complete_json(
                 prompts.REPAIR_PROMPT.format(
-                    failures=verify.repair_prompt_failures(report),
+                    # blocking only: a long sentence has its own cheaper repair
+                    # below, and it must not drag the whole chapter through a
+                    # rewrite that risks the parts that were already right
+                    failures=verify.repair_prompt_failures(report, blocking_only=True),
                     chapter_text=text,
                     chapter_json=_compact(chapter, limit=24000),
                 ),
@@ -342,11 +372,96 @@ def write_chapter(
         report = verify.verify_chapter(
             chapter, pages_text=pages_map, source_pages=page_end, brief=brief
         )
+
+    # Readability is repaired, never a veto. One section goes back with the
+    # measurement it failed; what the model returns is the same content in
+    # shorter sentences. Whatever is still long after that ships, named in the
+    # report, because a chapter with a hard sentence is worth having and a cover
+    # page with zero chapters is not.
+    if report.get("warnings"):
+        chapter, report = _repair_readability(
+            chapter,
+            report,
+            pages_map=pages_map,
+            source_pages=page_end,
+            brief=brief,
+            title_ar=title_ar,
+        )
+
     report["repairs"] = repairs
-    # A repair that did not fix it is not a pass. The chapter is dropped and
-    # named in the booklet's verification block, never shipped with a claim the
-    # book does not carry.
+    # A blocking failure that survived its repair is not a pass. The chapter is
+    # dropped and named in the booklet's verification block, never shipped with a
+    # claim the book does not carry.
     return (chapter if report["ok"] else None), report
+
+
+# How many sections one chapter may send back for a readability rewrite. The
+# verifier flags sections, and a chapter has a handful; a cap keeps a pathological
+# chapter from spending its budget on prose.
+MAX_READABILITY_FIXES = 4
+
+
+def _repair_readability(
+    chapter: dict,
+    report: dict,
+    *,
+    pages_map: dict[int, str],
+    source_pages: int,
+    brief: dict,
+    title_ar: str,
+) -> tuple[dict, dict]:
+    """Rewrite the sections the readability rule flagged, and re-verify.
+
+    Section by section, not chapter-wide: the failure is a paragraph's sentence
+    length, and sending the whole chapter back for it is ten times the tokens for
+    a worse result. The section keeps its page, its example and its table; only
+    `explanation` is replaced.
+    """
+    sections = chapter.get("sections") or []
+    warned = {
+        str(f.get("where")): f
+        for f in (report.get("warnings") or [])
+        if f.get("code") == "readability"
+    }
+    fixed = 0
+    for index, section in enumerate(sections, 1):
+        if fixed >= MAX_READABILITY_FIXES:
+            break
+        where = f"sections[{index}]"
+        if where not in warned or not isinstance(section, dict):
+            continue
+        failure = warned[where]
+        try:
+            got = llm.complete_json(
+                prompts.SECTION_FIX_PROMPT.format(
+                    section_json=_compact(
+                        {
+                            "title": section.get("title") or title_ar,
+                            "page": section.get("page"),
+                            "explanation": section.get("explanation") or [],
+                        },
+                        limit=8000,
+                    ),
+                    failures=f"- {failure.get('detail')} → {failure.get('fix')}",
+                    limit=verify.MAX_MEAN_SENTENCE,
+                ),
+                system=prompts.SECTION_FIX_SYSTEM,
+                max_tokens=3000,
+            )
+        except (llm.LLMError, llm.LLMNotConfigured):
+            break
+        explanation = [str(p).strip() for p in (got.get("explanation") or []) if str(p).strip()]
+        if not explanation:
+            # an empty rewrite is worse than a long sentence: keep what shipped
+            continue
+        sections[index - 1] = {**section, "explanation": explanation}
+        fixed += 1
+    chapter["sections"] = sections
+    report = verify.verify_chapter(
+        chapter, pages_text=pages_map, source_pages=source_pages, brief=brief
+    )
+    report["readability_fixed"] = fixed
+    return chapter, report
 
 
 class _NoSectionText(Exception):
@@ -541,6 +656,11 @@ def build_booklet(
             on_chapter(chapter)
 
     chapters.sort(key=lambda c: c.get("n") or 0)
+    if not chapters:
+        # Every chapter was dropped. A booklet with zero chapters renders as a
+        # cover page that says «الفصول: ٠», and a student has to open it to find
+        # out there is nothing in it. Fail with a sentence instead.
+        raise NothingToShip(dropped)
     model = {
         "scope": "chapter" if len(spans) == 1 else "book",
         "title_ar": title_ar,
@@ -554,6 +674,8 @@ def build_booklet(
             "ok": all(r["ok"] for r in reports),
             "chapters": len(reports),
             "failures": sum(len(r["failures"]) for r in reports),
+            "warnings": sum(len(r.get("warnings") or []) for r in reports),
+            "readability_fixed": sum(int(r.get("readability_fixed") or 0) for r in reports),
             "dropped": dropped,
             "provider": llm.provider_label(),
         },

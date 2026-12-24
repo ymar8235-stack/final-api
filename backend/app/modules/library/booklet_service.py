@@ -186,6 +186,11 @@ def chapter_payload(job: BookletJob, document_id: uuid.UUID) -> dict | None:
     """
     chapter = (job.result or {}).get("chapter")
     if not chapter:
+        # A job that finished before `chapter` was written kept its text under
+        # `chapters`; read it rather than telling the student there is none.
+        stored = [c for c in ((job.result or {}).get("chapters") or []) if isinstance(c, dict)]
+        chapter = stored[0] if stored else None
+    if not chapter:
         return None
     return {
         "document_id": str(document_id),

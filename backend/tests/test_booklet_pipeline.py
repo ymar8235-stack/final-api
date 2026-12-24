@@ -226,8 +226,9 @@ def test_the_renderer_draws_intro_sections_examples_and_mcq():
 # model writes well - nothing can, until there is a key.
 
 
-def _stub_model(monkeypatch, *, first_chapter, repair=None):
-    calls = {"plan": 0, "understand": 0, "sections": 0, "frame": 0, "questions": 0, "repair": 0}
+def _stub_model(monkeypatch, *, first_chapter, repair=None, fix_section=None):
+    calls = {"plan": 0, "understand": 0, "sections": 0, "frame": 0, "questions": 0,
+             "repair": 0, "fix_section": 0}
 
     def fake(prompt, **kwargs):
         if "خطّط فصل" in prompt:
@@ -264,6 +265,12 @@ def _stub_model(monkeypatch, *, first_chapter, repair=None):
         if "اكتب أسئلة فصل" in prompt:
             calls["questions"] += 1
             return {"questions": first_chapter["questions"]}
+        if "صياغته محتاجة تتصلّح" in prompt:
+            # the readability rewrite, one section at a time
+            calls["fix_section"] += 1
+            return fix_section if fix_section is not None else {
+                "explanation": first_chapter["sections"][0].get("explanation") or []
+            }
         calls["repair"] += 1
         return dict(repair if repair is not None else first_chapter)
 
@@ -314,17 +321,99 @@ def test_a_chapter_that_fails_verification_goes_back_once_and_then_ships(monkeyp
 
 
 def test_a_chapter_that_never_passes_is_dropped_not_shipped(monkeypatch):
+    """A grounding failure that survives its repair drops the chapter.
+
+    And a booklet with no chapters is not a booklet: the job fails with a
+    sentence instead of rendering a cover that says «الفصول: ٠».
+    """
     from final_engine import booklet_agent
 
     broken = written_chapter(points=[{"text": "قيمة الأصل 99999 دولار.", "page": 3}])
     _stub_model(monkeypatch, first_chapter=broken, repair=broken)
+    with pytest.raises(booklet_agent.NothingToShip) as raised:
+        booklet_agent.build_booklet(
+            SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
+            title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+        )
+    assert raised.value.dropped and raised.value.dropped[0]["n"] == 1
+    assert "مراجعة المحتوى" in str(raised.value)
+
+
+# --------------------------------------------------------------------------
+# Readability: repaired, never a veto
+
+
+LONG_SENTENCES = [
+    "المحاسبة هي العملية اللي بتسجل بيها كل العمليات المالية اللي بتحصل في الشركة "
+    "وبتفسرها بعد كده لللي بياخدوا القرار عشان يعرفوا الشركة واقفة فين وماشية على فين.",
+    "والفرق اللي بيتكرر في الأسئلة إن التسجيل مش غاية في حد ذاته وإن الغاية إن اللي "
+    "يقرا الرقم يعرف يعمل إيه بعده وياخد قراره على أساسه من غير ما يرجع للدفاتر كلها.",
+]
+
+
+def test_a_long_sentence_is_rewritten_and_the_chapter_ships(monkeypatch):
+    """The real failure: three sections averaged over 18 words and the chapter was
+    thrown away. Now the section goes back for a rewrite and the chapter ships."""
+    from final_engine import booklet_agent
+
+    long_form = written_chapter(sections=[{
+        "title": "تعريف المحاسبة", "page": 3,
+        "explanation": LONG_SENTENCES, "example": None, "table": None,
+    }])
+    short = {"explanation": [
+        "المحاسبة بتسجل العمليات المالية اللي بتحصل في الشركة.",
+        "وبعد كده بتفسرها للي بياخد القرار.",
+        "التسجيل مش غاية، الغاية إن اللي يقرا الرقم يعرف يعمل إيه بعده.",
+    ]}
+    calls = _stub_model(monkeypatch, first_chapter=long_form, fix_section=short)
     model = booklet_agent.build_booklet(
         SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
         title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
     )
-    assert model["chapters"] == []
-    assert model["verification"]["dropped"][0]["n"] == 1
-    assert model["verification"]["ok"] is False
+    assert calls["fix_section"] >= 1
+    assert model["chapters"], "a long sentence must never cost the chapter"
+    assert model["verification"]["ok"]
+    assert model["verification"]["warnings"] == 0
+    assert model["chapters"][0]["sections"][0]["explanation"] == short["explanation"]
+
+
+def test_a_chapter_still_ships_when_the_readability_repair_does_not_help(monkeypatch):
+    """Worst case: the rewrite comes back just as long. It ships, and we know."""
+    from final_engine import booklet_agent
+
+    long_form = written_chapter(sections=[{
+        "title": "تعريف المحاسبة", "page": 3,
+        "explanation": LONG_SENTENCES, "example": None, "table": None,
+    }])
+    calls = _stub_model(
+        monkeypatch, first_chapter=long_form,
+        fix_section={"explanation": LONG_SENTENCES},
+    )
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+    )
+    assert calls["fix_section"] >= 1
+    assert model["chapters"], "readability is not a veto"
+    assert model["verification"]["ok"]
+    assert model["verification"]["warnings"] >= 1
+    assert model["chapters"][0]["sections"][0]["explanation"] == LONG_SENTENCES
+
+
+def test_an_empty_rewrite_is_refused(monkeypatch):
+    """A model that returns nothing must not delete the paragraph it was fixing."""
+    from final_engine import booklet_agent
+
+    long_form = written_chapter(sections=[{
+        "title": "تعريف المحاسبة", "page": 3,
+        "explanation": LONG_SENTENCES, "example": None, "table": None,
+    }])
+    _stub_model(monkeypatch, first_chapter=long_form, fix_section={"explanation": []})
+    model = booklet_agent.build_booklet(
+        SEGMENTS, brief={"pages": 36, "questions_per_chapter": 0},
+        title_ar="المحاسبة المالية", student="أحمد عمار", source_pages=1008,
+    )
+    assert model["chapters"][0]["sections"][0]["explanation"] == LONG_SENTENCES
 
 
 def test_a_chapter_already_written_is_not_written_again(monkeypatch):

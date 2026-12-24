@@ -129,3 +129,45 @@ def test_readability_is_the_same_number_twice():
     text = "المحاسبة بتسجل اللي حصل. وهي بتفسره بعد كده. والفرق بين الاتنين واضح."
     assert verify.readability_metrics(text) == verify.readability_metrics(text)
     assert verify.readability_metrics(text)["sentences"] == 3
+
+
+def test_a_long_sentence_is_a_warning_not_a_block():
+    """The rule that cost a whole chapter: a style defect must not stop the ship."""
+    from final_engine import booklet_verify as verify
+
+    chapter = {"n": 1, "page_start": 1, "page_end": 2,
+               "intro": "ده فصل عن كلمة. وهو بيتكلم عن الكلمة وبس.",
+               "sections": [{"title": "قسم", "page": 1,
+                             "explanation": [" ".join(["كلمة"] * 40) + "."]}]}
+    report = verify.verify_chapter(chapter, pages_text={1: "كلمة " * 60}, source_pages=2)
+    assert report["ok"], report["blocking"]
+    assert report["blocking"] == []
+    assert [f["code"] for f in report["warnings"]] == ["readability"]
+    assert report["warnings"][0]["severity"] == "warn"
+
+
+def test_a_claim_the_book_does_not_carry_still_blocks():
+    from final_engine import booklet_verify as verify
+
+    chapter = {"n": 1, "page_start": 1, "page_end": 2,
+               "intro": "ده فصل عن الأصل. وهو بيتكلم عن القيمة.",
+               "sections": [{"title": "قسم", "page": 1, "explanation": ["نص."]}],
+               "points": [{"text": "قيمة الأصل 99999 دولار.", "page": 1}]}
+    report = verify.verify_chapter(chapter, pages_text={1: "قيمة الأصل 13005 دولار."}, source_pages=2)
+    assert not report["ok"]
+    assert "number" in [f["code"] for f in report["blocking"]]
+
+
+def test_the_blocking_repair_does_not_carry_the_readability_ones():
+    """One long sentence must not send the whole chapter back for a rewrite."""
+    from final_engine import booklet_verify as verify
+
+    report = {
+        "failures": [
+            {"code": "number", "where": "points[0]", "detail": "رقم", "fix": "صلّح", "severity": "block"},
+            {"code": "readability", "where": "sections[1]", "detail": "جملة طويلة", "fix": "قسّم", "severity": "warn"},
+        ],
+        "blocking": [{"code": "number", "where": "points[0]", "detail": "رقم", "fix": "صلّح", "severity": "block"}],
+    }
+    text = verify.repair_prompt_failures(report, blocking_only=True)
+    assert "number" in text and "readability" not in text

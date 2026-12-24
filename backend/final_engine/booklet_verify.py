@@ -30,6 +30,20 @@ AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 # that decides "this is too hard" makes every run a different document.
 MAX_MEAN_SENTENCE = 18     # words per sentence, averaged over one section
 MAX_UNDEFINED_TERMS = 4    # technical terms used before the chapter defines them
+
+# Which failures stop a chapter from shipping, and which only ask for a rewrite.
+#
+# A grounding failure is a claim the book does not carry: the content does not
+# ship, because shipping it breaks the one promise the product makes. A
+# readability failure is a style defect. It is repaired, and if the repair does
+# not take, the chapter still ships with the defect named in `warnings`.
+#
+# That split is not a matter of taste. Dropping a chapter over a 37-word sentence
+# produced a booklet whose cover read «الفصول: ٠» — a document that looks like a
+# deliverable and contains nothing. One long sentence is worth infinitely more to
+# a student than that.
+GROUNDING_CODES = frozenset({"page_range", "quote", "number"})
+ADVISORY_CODES = frozenset({"readability"})
 _DIACRITICS = re.compile(r"[\u064B-\u0652\u0670\u0640]")
 _NON_WORD = re.compile(r"[^\w\u0621-\u064A]+", re.UNICODE)
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
@@ -77,7 +91,10 @@ def verify_chapter(
     failures: list[dict] = []
 
     def fail(code: str, where: str, detail: str, fix: str) -> None:
-        failures.append({"code": code, "where": where, "detail": detail, "fix": fix})
+        severity = "warn" if code in ADVISORY_CODES else "block"
+        failures.append(
+            {"code": code, "where": where, "detail": detail, "fix": fix, "severity": severity}
+        )
 
     start = chapter.get("page_start") or 1
     end = chapter.get("page_end") or source_pages
@@ -190,10 +207,15 @@ def verify_chapter(
                 "عرّف المصطلح قبل ما تستخدمه، أو استخدم كلمة الكتاب نفسه",
             )
 
+    blocking = [f for f in failures if f.get("severity") == "block"]
+    warnings = [f for f in failures if f.get("severity") == "warn"]
     return {
-        "ok": not failures,
+        # `ok` is about what may ship, not about what is perfect
+        "ok": not blocking,
         "chapter": chapter.get("n"),
         "failures": failures,
+        "blocking": blocking,
+        "warnings": warnings,
         "checked": {
             "pages": len(range(start, end + 1)),
             "strings": len(_strings(chapter)),
@@ -242,10 +264,16 @@ def _walk_pages(value, path="") -> list[tuple[str, object]]:
     return out
 
 
-def repair_prompt_failures(report: dict, limit: int = 12) -> str:
-    """The failures as a numbered list the writer can act on, in Arabic."""
+def repair_prompt_failures(report: dict, limit: int = 12, blocking_only: bool = False) -> str:
+    """The failures as a numbered list the writer can act on, in Arabic.
+
+    `blocking_only` leaves the advisory ones out: readability has its own,
+    cheaper repair on the section that failed, and mixing the two sends the whole
+    chapter back for a rewrite when one paragraph needed shorter sentences.
+    """
+    source = report.get("blocking") if blocking_only else report.get("failures")
     lines = []
-    for i, f in enumerate(report.get("failures", [])[:limit], 1):
+    for i, f in enumerate((source or [])[:limit], 1):
         lines.append(f"{i}. [{f['code']}] {f['where']}: {f['detail']} → {f['fix']}")
     if not lines:
         return "مفيش."
@@ -273,4 +301,6 @@ def verify_booklet(model: dict, *, pages_text_by_chapter: dict[int, dict[int, st
         "chapters": reports,
         "missing_chapters": missing,
         "failures": sum(len(r["failures"]) for r in reports),
+        "blocking": sum(len(r.get("blocking") or []) for r in reports),
+        "warnings": sum(len(r.get("warnings") or []) for r in reports),
     }
