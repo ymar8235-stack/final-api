@@ -176,25 +176,9 @@ _UNDRAWABLE = re.compile(
 )
 
 
-_SEPARATED_NUMBER = re.compile(
-    r"([0-9\u0660-\u0669]+)\s*[-–]\s*([0-9\u0660-\u0669]+)"
-)
-
-
-def keep_number_order(text: str) -> str:
-    """«١-٢» prints as «٢-١» unless the hyphen is anchored.
-
-    Arabic-Indic digits are bidi class AN and the hyphen between them is a
-    neutral: in a right-to-left line that neutral takes the paragraph direction and
-    the two numbers swap places, so a student looking for lesson 2 of unit 1 is
-    sent to lesson 1 of unit 2. Isolate characters (U+2066) are dropped by the
-    shaper and a dir="ltr" span does not survive either — both measured on the
-    text layer. A left-to-right mark on each side of the hyphen does survive it:
-    the extracted text then reads ١ then - then ٢ in that order.
-    """
-    return _SEPARATED_NUMBER.sub(
-        lambda m: f"{m.group(1)}\u200e-\u200e{m.group(2)}", text or ""
-    )
+# The anchoring rule lives in booklet.py now, beside arabic_digits, so the prose
+# and block renderers cannot drift: one rule, one place. `arabic_digits` applies
+# it on the way through, and `_esc` below goes through `arabic_digits`.
 
 
 def drawable(text: str) -> str:
@@ -228,7 +212,7 @@ def _plain(text) -> str:
 def _esc(text) -> str:
     from html import escape
 
-    return escape(keep_number_order(arabic_digits(drawable(_plain(text)))))
+    return escape(arabic_digits(drawable(_plain(text))))
 
 
 def _doc_head(doc: dict) -> str:
@@ -321,7 +305,7 @@ def _title_html(title) -> str:
     """
     from html import escape
 
-    return escape(keep_number_order(arabic_digits(drawable(title))))
+    return escape(arabic_digits(drawable(title)))
 
 
 def _topic(tp: dict) -> str:

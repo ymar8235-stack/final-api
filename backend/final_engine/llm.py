@@ -206,6 +206,14 @@ DEFAULT_TIMEOUT_S = 60
 # Cloudflare's free allowance, in neurons, per day (00:00 UTC). A chapter on the
 # primary model is 250-400 neurons, so ten thousand is 25-40 chapters: the budget
 # refuses work it cannot pay for instead of dying in the middle of one.
+# The student's own day, so «بكرة» means tomorrow where he is, not tomorrow in UTC.
+try:
+    from zoneinfo import ZoneInfo
+
+    LOCAL_TZ = ZoneInfo("Africa/Cairo")
+except Exception:  # pragma: no cover - a stripped image without tzdata
+    LOCAL_TZ = timezone.utc
+
 NEURONS_PER_CHAPTER = 400
 DAILY_NEURON_BUDGET = 10000
 _WARN_AT = 0.70
@@ -1107,14 +1115,24 @@ def describe_capacity() -> str:
 
 
 def _exhausted_sentence(entries: list[ModelEntry]) -> str:
+    """What the student reads when every bucket is spent.
+
+    The rule is his own day, not a window of hours. A fixed six-hour threshold
+    told a student at nine in the evening «تقدر تبدأ تاني بعد ٣٥٩ دقيقة» when the
+    honest sentence was «جرّب تاني بكرة الصبح»: the wait crossed midnight in his
+    timezone. If the bucket comes back on a later local day the sentence says
+    tomorrow; if it comes back today, it says how long.
+    """
     reset = _soonest_reset(entries)
     if reset is None:
         return BUDGET_SPENT_AR
-    minutes = int((reset - datetime.now(timezone.utc)).total_seconds() // 60)
-    if minutes <= 360:
-        return ("المزوّدين المجانيين مشغولين دلوقتي، والمذكرة تقدر تبدأ تاني بعد "
-                f"{max(1, minutes)} دقيقة.")
-    return f"{BUDGET_SPENT_AR} (الاستخدام المجاني بيرجع {reset:%H:%M} UTC)"
+    now = datetime.now(timezone.utc)
+    local_day = now.astimezone(LOCAL_TZ).date()
+    if reset.astimezone(LOCAL_TZ).date() > local_day:
+        return BUDGET_SPENT_AR
+    minutes = int((reset - now).total_seconds() // 60)
+    return ("المزوّدين المجانيين مشغولين دلوقتي، والمذكرة تقدر تبدأ تاني بعد "
+            f"{max(1, minutes)} دقيقة.")
 
 
 # Per context, not per process. A module global is shared by every job in the

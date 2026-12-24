@@ -67,6 +67,7 @@ def request(
     chapters_en: dict[str, str] | None = None,
     brief: dict | None = None,
     writer: str | None = None,
+    questions: str | None = None,
 ) -> tuple[BookletJob, bool]:
     """Create, reuse or re-queue this document's booklet job.
 
@@ -94,7 +95,7 @@ def request(
     from final_engine import booklet_spec
 
     params: dict | None = None
-    if chapters_en or brief or writer:
+    if chapters_en or brief or writer or questions:
         params = {}
         if chapters_en:
             params["chapters_en"] = chapters_en
@@ -104,6 +105,10 @@ def request(
             if writer not in ("model_first", "extraction_first"):
                 raise Conflict("مفيش كاتب بالاسم ده.")
             params["writer"] = writer
+        if questions:
+            if questions not in ("from_book", "writer"):
+                raise Conflict("مفيش مصدر أسئلة بالاسم ده.")
+            params["questions"] = questions
     job = get(db, document.id, chapter)
 
     if job is None:

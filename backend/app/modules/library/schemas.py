@@ -234,6 +234,11 @@ class BookletRequest(BaseModel):
     # leaves a topic unexplained). Omitted means model_first, so a client that
     # sends nothing keeps the path it already shipped.
     writer: str | None = None
+    # Where the chapter's questions come from. `from_book` keeps the model's
+    # prose and replaces its questions with a set asked of the book's own text,
+    # each carrying its page, each passing the same gate the generated ones get.
+    # Omitted means the writer's own questions, as shipped.
+    questions: str | None = None
 
 
 class ChapterSectionOut(BaseModel):

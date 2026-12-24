@@ -463,6 +463,7 @@ class _Plan:
     already: list[dict] = field(default_factory=list)
     drafts: dict = field(default_factory=dict)
     writer: str = "model_first"
+    questions_from_book: bool = False
     page_budget: int | None = None
     problem: tuple[str, str] | None = None
 
@@ -505,6 +506,7 @@ def _load(job_id: uuid.UUID) -> _Plan | None:
         }
         plan.brief = booklet_spec.normalize(params.get("brief") or {})
         plan.writer = str(params.get("writer") or "model_first")
+        plan.questions_from_book = str(params.get("questions") or "") == "from_book"
         plan.page_budget = job.page_budget
         # Chapters already written are kept in result.chapters, so a quota wall,
         # a crash or a redeploy resumes the booklet instead of paying for the
@@ -604,6 +606,7 @@ def _build(job_id: uuid.UUID) -> None:
             on_progress=lambda stage, pct: _progress(job_id, stage=stage, pct=pct),
             writer=plan.writer,
             page_budget=plan.page_budget,
+            questions_from_book=plan.questions_from_book,
         )
     except booklet_agent.NoSuchChapter as exc:
         # The book has chapters and not this one. The student gets the list.

@@ -886,6 +886,148 @@ def resolve_chapter_spans(segments: list[dict], *, title_ar: str = "") -> list[d
     return spans
 
 
+def question_problem(
+    stem: str,
+    page,
+    page_start: int | None,
+    page_end: int | None,
+) -> str | None:
+    """Why this question must not be printed, or None when it may be.
+
+    Every reason here is a defect seen on a real page: a citation outside the
+    chapter, markup the writer emitted, text that came back mirrored from the
+    PDF's visual order, and a stem that stops mid-sentence so the student is
+    asked something that is not a question.
+    """
+    from ingest import arabic as arabic_text
+
+    if not stem:
+        return "empty stem"
+    if "\\" in stem or "$" in stem:
+        return "carries markup"
+    if arabic_text.looks_reversed(stem):
+        return "looks mirrored"
+    if page is not None and page_start is not None and page_end is not None:
+        try:
+            if not (int(page_start) <= int(page) <= int(page_end)):
+                return f"cites page {page}, outside the chapter {page_start}-{page_end}"
+        except (TypeError, ValueError):
+            return f"page {page!r} is not a number"
+    tail = stem.rstrip(" \u200f\u200e")
+    if not tail.endswith(("؟", "?", ":", "\u061f")):
+        return "stem does not end in a question"
+    return None
+
+
+def book_questions(
+    *,
+    title_ar: str,
+    body: str,
+    brief: dict,
+    want: int,
+    page_start: int | None = None,
+    page_end: int | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """The chapter's questions, asked of the book's own text.
+
+    A question bank is the one thing an Egyptian textbook writes in usable form:
+    «أسئلة الفصل» at the end of the unit, with the answers in the teacher's
+    edition. The model is shown that text and asked to turn it into questions -
+    it is not asked to invent any - and a question citing a page outside the
+    chapter is dropped, because a citation outside the range is the cheapest
+    proof that the question did not come from the chapter.
+
+    Returns the questions and what was dropped, so the drop is never silent.
+    """
+    if want <= 0:
+        return [], []
+    got = llm.complete_json(
+        prompts.QUESTIONS_PROMPT.format(
+            title_ar=title_ar,
+            brief=spec.brief_text(brief),
+            body=(body or title_ar)[:12000],
+            questions_per_chapter=want,
+            question_types="\u060c ".join(brief.get("question_types") or ["short", "mcq"]),
+        ),
+        system=prompts.WRITE_SYSTEM,
+        max_tokens=4096,
+    )
+    questions: list[dict] = []
+    dropped: list[dict] = []
+    for q in got.get("questions") or []:
+        if not isinstance(q, dict):
+            continue
+        stem = str(q.get("q") or q.get("question") or q.get("stem") or "").strip()
+        if not stem:
+            continue
+        page = q.get("page")
+        # The gate a lifted question has to pass is the same gate the generated
+        # ones get, because the book's own questions are sometimes worse than the
+        # model's: badly OCR'd, mirrored, or cut off mid-sentence. A question that
+        # fails is dropped and the count reports the shortfall - never printed to
+        # fill a number.
+        reason = question_problem(stem, page, page_start, page_end)
+        if reason:
+            dropped.append(
+                {
+                    "dropped": "question",
+                    "page": page,
+                    "why": reason,
+                    "text": stem[:90],
+                }
+            )
+            continue
+        options = [str(o) for o in (q.get("options") or [])]
+        questions.append(
+            {
+                "n": len(questions) + 1,
+                "kind": "mcq" if options else "short",
+                "q": stem,
+                "options": options,
+                "a": str(q.get("a") or q.get("answer") or ""),
+                "page": page,
+            }
+        )
+        if len(questions) >= want:
+            break
+    return questions, dropped
+
+
+def _questions_from_the_book(
+    chapter: dict,
+    *,
+    pages_text: dict[int, str],
+    brief: dict,
+    want: int,
+) -> tuple[dict, int, list[dict]]:
+    """Replace the model's questions with the book's, keeping the chapter if not.
+
+    The model explains; the book supplies the questions. If the book's range
+    cannot produce a usable set the model's own questions stay, because a chapter
+    with no questions is worse than one whose questions were written rather than
+    lifted.
+    """
+    start = chapter.get("page_start")
+    end = chapter.get("page_end")
+    body = chapter_text(pages_text, int(start or 1), int(end or start or 1))
+    questions, dropped = book_questions(
+        title_ar=chapter.get("title_ar") or "",
+        body=body,
+        brief=brief,
+        want=want,
+        page_start=start,
+        page_end=end,
+    )
+    if len(questions) < 5:
+        return chapter, 0, dropped
+    replaced = dict(chapter)
+    replaced["questions"] = questions
+    replaced["answer_key"] = " | ".join(
+        f"({q['n']}: {q['a'][:60]})" for q in questions if q.get("a")
+    )
+    return replaced, len(questions), dropped
+
+
 def build_booklet(
     segments: list[dict],
     *,
@@ -904,6 +1046,8 @@ def build_booklet(
     on_draft: Callable[[int, dict], None] | None = None,
     writer: str = "model_first",
     page_budget: int | None = None,
+    questions_from_book: bool = False,
+    questions_wanted: int | None = None,
 ) -> dict:
     """Run the whole chain over an ingested book and return the booklet model.
 
@@ -997,6 +1141,21 @@ def build_booklet(
         if chapter is None:
             dropped.append({"n": span["n"], "reason": "failed verification", "failures": report["failures"][:5]})
             continue
+        if questions_from_book and chapter is not None:
+            chapter, lifted, q_dropped = _questions_from_the_book(
+                chapter,
+                pages_text=pages_text,
+                brief=brief,
+                want=int(questions_wanted or brief.get("questions_per_chapter") or 15),
+            )
+            report["questions_from_book"] = lifted
+            if lifted:
+                report["questions_shortfall"] = max(
+                    0,
+                    int(questions_wanted or brief.get("questions_per_chapter") or 15) - lifted,
+                )
+            if q_dropped:
+                report.setdefault("drops", []).extend(q_dropped)
         chapters.append(chapter)
         if on_chapter:
             on_chapter(chapter)
