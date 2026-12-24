@@ -114,3 +114,40 @@ def test_a_short_lifted_set_leaves_the_models_questions_in_place(monkeypatch):
     )
     chapter = model["chapters"][0]
     assert [q["q"] for q in chapter["questions"]] == ["سؤال من الموديل؟"]
+
+
+def test_the_hybrid_does_not_ask_the_model_for_questions(monkeypatch):
+    """The verifier must not demand a set the book is about to supply.
+
+    A rebuilt chapter carrying the book's own question bank was dropped for
+    «0 سؤالًا بدل 15» before the bank was attached: the writer was still asked
+    for fifteen, and the verifier checked for them first.
+    """
+    monkeypatch.setattr(booklet_agent.llm, "configured", lambda: True)
+    monkeypatch.setattr(booklet_agent.llm, "provider_label", lambda: "stub")
+    seen: dict = {}
+
+    def fake_write_chapter(**kw):
+        seen.update(kw)
+        return (
+            {
+                "n": kw["n"], "title_ar": kw["title_ar"], "page_start": kw["page_start"],
+                "page_end": kw["page_end"], "intro": "مقدمة.", "sections": [],
+                "points": [], "definitions": [], "questions": [], "answer_key": "",
+            },
+            {"ok": True, "failures": [], "blocking": [], "warnings": [], "chapter": kw["n"]},
+        )
+
+    monkeypatch.setattr(booklet_agent, "write_chapter", fake_write_chapter)
+    monkeypatch.setattr(
+        booklet_agent.llm, "complete_json",
+        lambda *a, **k: {"questions": [
+            {"q": f"سؤال رقم {i}؟", "a": "جواب", "page": 54} for i in range(1, 7)
+        ]},
+    )
+    booklet_agent.build_booklet(
+        _book(), title_ar="الإحصاء", student="طالب", source_pages=148,
+        chapters=[3], questions_from_book=True, questions_wanted=6,
+        brief={"questions_per_chapter": 15},
+    )
+    assert seen["brief"]["questions_per_chapter"] == 0, seen["brief"]

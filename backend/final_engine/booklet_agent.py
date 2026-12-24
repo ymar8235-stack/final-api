@@ -1064,6 +1064,12 @@ def build_booklet(
             "the booklet writer needs a model: set FINAL_LLM_MODELS and the provider's key"
         )
     brief = spec.normalize(brief)
+    if questions_from_book:
+        # The book supplies the questions, so the model is not asked for them and
+        # the verifier does not demand them: a chapter that carried the book's own
+        # question bank failed verification for «0 سؤالًا بدل 15» and was dropped
+        # before the bank was ever attached.
+        brief = {**brief, "questions_per_chapter": 0}
     pages_text = pages_from_segments(segments)
     spans = resolve_chapter_spans(segments, title_ar=title_ar)
     if chapters:
