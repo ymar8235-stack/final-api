@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -48,7 +50,32 @@ def create_app() -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok", "env": settings.env}
 
+    @app.get("/version", tags=["ops"])
+    def version() -> dict[str, str]:
+        """What is actually running, so a deploy can be checked without a console.
+
+        Three empty renders of the deploy dashboard in one hour, each costing a
+        browser lease and a turn, while the only question that mattered was which
+        commit the service is on. Render sets RENDER_GIT_COMMIT; the start time
+        says whether the process restarted, and the prompt digest says whether the
+        prompt bodies came with it - a commit that moved without the digest moving
+        is a deploy that did not carry its change.
+        """
+        from final_engine import booklet_prompts
+
+        return {
+            "commit": os.environ.get("RENDER_GIT_COMMIT", "unknown")[:12],
+            "branch": os.environ.get("RENDER_GIT_BRANCH", "unknown"),
+            "started_at": STARTED_AT,
+            "prompt_version": getattr(booklet_prompts, "PROMPT_VERSION", "unknown"),
+            "env": settings.env,
+        }
+
     return app
 
+
+from datetime import datetime, timezone
+
+STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 app = create_app()
