@@ -121,7 +121,7 @@ h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
 .callout-h { font-family: "KufiX"; font-weight: 800; font-size: 9.4pt; color: #0f766e; margin-bottom: 1.2mm; }
 .callout ul { margin: 0; padding-right: 4.5mm; }
 .callout li { font-size: 9pt; line-height: 1.55; color: #12233f; margin-bottom: .6mm; }
-.howto { position: absolute; bottom: 14mm; right: 18mm; left: 18mm; background: #fdf1e6; border-right: 1.4mm solid #e8730c; padding: 3.2mm 4.5mm; }
+.howto { position: static; margin: 6mm 0 14mm; background: #fdf1e6; border-right: 1.4mm solid #e8730c; padding: 3.2mm 4.5mm; }
 .howto h3 { margin: 0 0 2mm; font-size: 10.5pt; color: #12233f; font-weight: 800; }
 .howto ul { margin: 0; padding-right: 4.5mm; }
 .howto li { font-size: 8.6pt; line-height: 1.5; margin-bottom: .7mm; }
@@ -379,8 +379,11 @@ def _cover(model) -> str:
 <td class="te"></td>
 <td class="p">{arabic_digits(point.get('page', ''))}</td></tr>"""
                 )
+        # A labelled chip with nothing after it reads as a bug, not as a design.
+        # A reader with no name gets three chips, not a fourth one that says
+        # «إعداد:» and then stops.
         chips = [
-            f"إعداد: <b>{_esc(model['student'])}</b>",
+            *([f"إعداد: <b>{_esc(model['student'])}</b>"] if _name(model) else []),
             f"الفصل: <b>ص {arabic_range(*_range_of(ch))}</b>",
             f"الكتاب: <b>{arabic_digits(model['source']['pages'])} صفحة</b>",
             f"أسئلة: <b>{arabic_digits(len(ch.get('questions') or []))}</b>",
@@ -402,7 +405,7 @@ def _cover(model) -> str:
             )
         totals = model["totals"]
         chips = [
-            f"إعداد: <b>{_esc(model['student'])}</b>",
+            *([f"إعداد: <b>{_esc(model['student'])}</b>"] if _name(model) else []),
             f"الكتاب: <b>{arabic_digits(model['source']['pages'])} صفحة</b>",
             f"الفصول: <b>{arabic_digits(totals['chapters'])}</b>",
             f"أسئلة: <b>{arabic_digits(totals['questions'])}</b>",
@@ -487,9 +490,14 @@ def _cover(model) -> str:
       </ul>
     </div>
   </div>
-  <div class="cover-foot"><span>{_esc(model['student'])}</span><span class="o">مذكرة من الكتاب · لا تُقرأ بدل الكتاب</span></div>
+  <div class="cover-foot">{f"<span>{_esc(model['student'])}</span>" if _name(model) else "<span></span>"}<span class="o">مذكرة من الكتاب · لا تُقرأ بدل الكتاب</span></div>
 </section>
 """
+
+
+def _name(model) -> str:
+    """The reader's name, or nothing. The cover asks before it prints a label."""
+    return str(model.get("student") or "").strip()
 
 
 def _callout_line(line: str) -> str:

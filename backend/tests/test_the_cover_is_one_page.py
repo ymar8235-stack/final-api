@@ -109,3 +109,30 @@ def test_compose_renders_the_cover_and_not_the_chapter(tmp_path, monkeypatch):
     )
     # exactly one cover render: only the last render names the reader
     assert [i for i, h in enumerate(seen) if "أحمد عمار" in h] == [len(seen) - 1]
+
+
+def test_a_reader_with_no_name_gets_no_empty_author_chip():
+    """«إعداد:» with nothing after it is a label that promises a value and fails.
+
+    The QA account has no display name, so the chip was a rounded box holding a
+    colon. A cover asks before it prints a label.
+    """
+    named = booklet_render.cover_html(_model("أحمد عمار"))
+    anonymous = booklet_render.cover_html(_model(""))
+
+    assert "إعداد" in named
+    assert "أحمد عمار" in named
+    assert "إعداد" not in anonymous
+
+
+def test_the_how_to_box_is_in_the_flow_and_not_pinned_over_the_content():
+    """It was `position: absolute; bottom: 14mm`, so a long contents list ran under it.
+
+    In the flow it sits after the intro, and a cover with more content pushes it
+    down instead of printing on top of it.
+    """
+    css = booklet_render.CSS
+    rule = css.split(".howto {", 1)[1].split("}", 1)[0]
+
+    assert "position: absolute" not in rule
+    assert "position: static" in rule
