@@ -20,7 +20,7 @@ import hmac
 import traceback
 import uuid
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -183,3 +183,22 @@ def page_segments_diagnostic(
         "problems": [item for item in out if not item["ok"]],
         "items": out[:200],
     }
+
+
+@router.post("/books/{document_id}/fill")
+def fill_book(
+    document_id: uuid.UUID,
+    x_service_key: str = Header(default=""),
+    max_chapters: int | None = Query(None, ge=1),
+) -> dict:
+    """Write this book's chapters into the store, once, for every student.
+
+    An operator action, not a student request: it is minutes of model work and it
+    writes rows every reader of the book is served from. `standard` only, because
+    the other tiers are written the first time somebody asks for one.
+    """
+    if not _authorised(x_service_key):
+        raise NotFound("no such book")
+    from app.jobs.booklet_fill_run import fill_book as run_fill
+
+    return run_fill(document_id, max_chapters=max_chapters)
