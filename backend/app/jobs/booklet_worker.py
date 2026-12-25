@@ -255,7 +255,7 @@ def _progress(job_id: uuid.UUID, *, stage: str, pct: int) -> None:
             ).first()
             if row is not None and str(row[0]) == "failed" and "اتلغت" in str(row[1] or ""):
                 raise JobCancelled(str(job_id))
-            session.execute(
+            result = session.execute(
                 text(
                     "UPDATE booklet_jobs SET stage = :stage, progress_pct = :pct, "
                     "updated_at = now() WHERE id = :id"
@@ -263,6 +263,17 @@ def _progress(job_id: uuid.UUID, *, stage: str, pct: int) -> None:
                 {"stage": stage, "pct": pct, "id": job_id},
             )
             session.commit()
+            if not result.rowcount:
+                # An UPDATE that matches nothing commits happily and prints
+                # nothing. `booklet_jobs` carries row-level security, so a role
+                # with no policy sees zero rows rather than an error, and the app
+                # shows a student a progress bar driven by nothing. Say it out
+                # loud instead of looking like a job that simply stopped moving.
+                print(
+                    f"booklet job {job_id} progress wrote 0 rows "
+                    f"({stage} {pct}%) - the row was not updated",
+                    flush=True,
+                )
     except JobCancelled:
         raise
     except Exception:

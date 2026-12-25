@@ -464,19 +464,30 @@ _USED_MODEL: ContextVar[str] = ContextVar("booklet_used_model", default="")
 # work) is the one that got its job killed. The worker registers a function that
 # touches its row; every call and every attempt through the provider ladder fires
 # it, and a stage that never thought about heartbeats inherits one anyway.
-_HEARTBEAT: ContextVar = ContextVar("llm_heartbeat", default=None)
+# A plain module global, not a ContextVar. A ContextVar does not propagate into a
+# bare ThreadPoolExecutor worker - `asyncio.to_thread` copies the context and
+# `copy_context().run(...)` copies it, but `pool.submit` does not - so a beat read
+# from a section thread would silently find the default and do nothing, forever,
+# with no traceback. That is exactly the six minutes of silence this replaced.
+# The process runs one booklet at a time; there is nothing per-request to scope.
+_HEARTBEAT = None
+_HEARTBEAT_LOCK = threading.Lock()
 
 
 def set_heartbeat(fn) -> None:
-    _HEARTBEAT.set(fn)
+    global _HEARTBEAT
+    with _HEARTBEAT_LOCK:
+        _HEARTBEAT = fn
 
 
 def clear_heartbeat() -> None:
-    _HEARTBEAT.set(None)
+    global _HEARTBEAT
+    with _HEARTBEAT_LOCK:
+        _HEARTBEAT = None
 
 
 def _beat() -> None:
-    fn = _HEARTBEAT.get()
+    fn = _HEARTBEAT
     if fn is None:
         return
     try:
