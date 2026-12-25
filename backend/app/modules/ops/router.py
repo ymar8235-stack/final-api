@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.errors import NotFound
+from app.modules.academic.models import StudentProfile
 from app.modules.library.models import BookletJob, Document, Segment
 
 router = APIRouter(prefix="/ops", tags=["ops"])
@@ -210,6 +211,55 @@ def fill_book(
     if job.get("error"):
         raise NotFound("no such book")
     return job
+
+
+@router.post("/books/{document_id}/grant")
+def grant_book(
+    document_id: uuid.UUID,
+    user_id: uuid.UUID = Query(...),
+    x_service_key: str = Header(default=""),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Give one account the book another account already has.
+
+    **The entitlement is the `documents` row.** Row-level security decides what a
+    student reads, so a brand-new account sees an empty library and every chapter
+    is a 404 until it uploads a book of its own - there is no separate entitlement
+    table and no sharing model. This copies the row for a test account so an
+    end-to-end run does not have to re-upload and re-ingest a book that is already
+    in the store: the blob is content-addressed, so the copy is one row and no
+    bytes, and the stored chapters are keyed by blob and served to whoever holds a
+    document that points at it.
+    """
+    if not _authorised(x_service_key):
+        raise NotFound("no such book")
+    source = db.get(Document, document_id)
+    if source is None:
+        raise NotFound("no such book")
+    profile_id = db.scalar(
+        select(StudentProfile.id).where(StudentProfile.user_id == user_id)
+    )
+    if profile_id is None:
+        raise NotFound("no such account")
+    existing = db.scalar(
+        select(Document).where(
+            Document.student_profile_id == profile_id,
+            Document.blob_id == source.blob_id,
+        )
+    )
+    if existing is not None:
+        return {"document_id": str(existing.id), "created": False}
+    row = Document(
+        student_profile_id=profile_id,
+        blob_id=source.blob_id,
+        title=source.title,
+        kind=source.kind,
+        status=source.status,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"document_id": str(row.id), "created": True, "blob_id": str(source.blob_id)}
 
 
 @router.get("/books/fills/{job_id}")
