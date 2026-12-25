@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 from fastapi import FastAPI
@@ -81,6 +82,13 @@ def create_app() -> FastAPI:
             "started_at": STARTED_AT,
             "prompt_version": getattr(booklet_prompts, "PROMPT_VERSION", "unknown"),
             "env": settings.env,
+            # The first eight hex characters of sha256 over the signing key. Not the
+            # key and not reversible to it: it exists so two boots, or two instances,
+            # can be told apart without anyone reading a secret. One value across a
+            # dozen fetches means one key; two values mean a session minted on one
+            # instance is refused by the other, which looks exactly like an expired
+            # token from the outside.
+            "jwt_key": hashlib.sha256(settings.jwt_secret.encode()).hexdigest()[:8],
         }
 
     return app
