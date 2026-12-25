@@ -197,16 +197,23 @@ table.map .mt { font-family: "KufiX"; font-weight: 700; color: #12233f; }
 .block-head .line { flex: 1; border-bottom: .4pt solid #dde2ea; }
 
 .points { margin: 0; padding: 0; list-style: none; }
+/* A flex row, not an absolutely positioned badge. Measured on a real chapter: the
+   line started 5.6pt left of the content box and its badge another 5pt beyond
+   that, because the badge was taken out of the flow at `right: 0` and the line
+   was left to fend for itself. Nothing inside a flex row can leave it, and the
+   logical start edge means the same rule works when anything renders LTR. */
 .points li {
-  position: relative; padding-right: 7mm; margin-bottom: 2.2mm; font-size: 10pt; line-height: 1.6;
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 1.4mm;
+  padding-inline-start: 6mm; margin-bottom: 2.2mm; font-size: 10pt; line-height: 1.6;
   break-inside: avoid;
 }
 .points li .mk {
-  position: absolute; right: 0; top: .4mm; width: 4.4mm; height: 4.4mm; background: #12233f;
+  flex: 0 0 4.4mm; height: 4.4mm; background: #12233f;
   color: #fff; font-family: "KufiX"; font-weight: 700; font-size: 6.8pt; border-radius: 1mm;
   display: flex; align-items: center; justify-content: center;
+  align-self: flex-start; margin-top: .6mm;
 }
-.points li .badge { margin-right: .8mm; }
+.points li .badge { margin-inline-start: .8mm; }
 
 table.cols2 { width: 100%; max-width: 100%; border-collapse: collapse; table-layout: fixed; }
 /* A fixed-layout table whose cells hold long Arabic runs expands past the page
