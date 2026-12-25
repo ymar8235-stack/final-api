@@ -731,6 +731,22 @@ def _map_page(model) -> str:
 </section>"""
 
 
+def cover_html(model, *, gap: float = 0.0) -> str:
+    """The cover page alone, as its own document.
+
+    The cover is the one page that belongs to the reader: their name, their
+    chapter's contents. It was being produced by rendering the whole booklet and
+    keeping page one, which meant every request paid for every page - five
+    rendered, four thrown away, and the page-balancing loop run over pages nobody
+    was going to see. On the instance this ships on that was a minute per reader.
+
+    Same head, same stylesheet, same fonts, one page of markup: the cover is the
+    first page of the full document, so it has to be built from the same pieces,
+    not from a second copy of them.
+    """
+    return _document(model, _cover(model), gap=gap)
+
+
 def html(model, *, gap: float = 0.0, qa_scale: float = 1.0) -> str:
     # The footer belongs to whoever is reading. It used to print one person's name
     # and one subject on every page, which put a stranger's name in every student's
@@ -751,6 +767,23 @@ def html(model, *, gap: float = 0.0, qa_scale: float = 1.0) -> str:
     # summarise and must not look like a book that failed to build.
     tail = _map_page(model) if (model.get("scope") or "book") != "chapter" else ""
     body = _cover(model) + "".join(_chapter(ch) for ch in model["chapters"]) + tail
+    return _document(model, body, gap=gap, qa_scale=qa_scale, footer=footer, css=css)
+
+
+def _document(model, body: str, *, gap: float = 0.0, qa_scale: float = 1.0,
+              footer: str | None = None, css: str | None = None) -> str:
+    """The head and the stylesheet, so a cover and a booklet cannot drift apart."""
+    if css is None:
+        student = str(model.get("student") or "").strip()
+        subject = str(model.get("subject_ar") or model.get("title_ar") or "").strip()
+        footer = " · ".join(part for part in (student, subject) if part)
+        css = CSS.replace("FONTDIR", FONT_DIR).replace("FOOTER", footer)
+        if qa_scale != 1.0:
+            css += (
+                f"<style>.qa .q{{font-size:{9 * qa_scale:.2f}pt}}"
+                f".qa .a{{font-size:{9 * qa_scale:.2f}pt;line-height:{1.5 * qa_scale:.2f}}}"
+                f".qa .item{{margin-bottom:{3.2 * qa_scale:.2f}mm}}</style>"
+            )
     return f"""<!doctype html>
 <html dir="rtl" lang="ar"><head><meta charset="utf-8">
 <style>.block,.section,.pane{{padding-top:{gap}mm}}</style>
@@ -1140,6 +1173,25 @@ def to_pdf_balanced(model, out_pdf: str, *, engine_name: str | None = None, trie
     return {"engine": name, "gap_mm": best["gap"], "fills": measure_fill(out_pdf),
             "bounds": render_verdict([]),
             "seconds": round(best["seconds"], 1)}
+
+
+def to_pdf_cover(model, out_pdf: str, *, engine_name: str | None = None) -> dict:
+    """Print the cover page alone. One page, no balancing, no bounds pass.
+
+    The cover is the reader's own page, so it is the one page whose cost multiplies
+    by the number of students who open the book. It used to be produced by
+    rendering the whole booklet and keeping page one: five pages rendered, four
+    thrown away, the balancer run over pages nobody would see, a minute per reader
+    on the instance this ships on.
+
+    No bounds pass here on purpose. The chapter's pages were checked when it was
+    admitted; the cover is one page of the same template with the reader's name in
+    it, and a page that fails here has no chapter to refuse.
+    """
+    name = engine_name or engine()
+    render = to_pdf_weasy if name == "weasyprint" else to_pdf
+    seconds = render(cover_html(model), out_pdf)
+    return {"engine": name, "seconds": round(seconds, 2)}
 
 
 def number_pages(pdf_path: str, *, first: int = 2) -> int:

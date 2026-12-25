@@ -138,7 +138,10 @@ def compose(chapter: dict, *, blob_id: uuid.UUID, student: str, title_ar: str,
                    book_title=book_title, brief=brief)
     with tempfile.TemporaryDirectory() as tmp:
         cover_path = os.path.join(tmp, "cover.pdf")
-        booklet_render.to_pdf_balanced(model, cover_path)
+        # The cover alone, not the whole booklet with four pages discarded: this
+        # render happens once per reader, and rendering five pages to keep one was
+        # a minute of a request that only needed a page.
+        booklet_render.to_pdf_cover(model, cover_path)
         cover = pymupdf.open(cover_path)
         shared_doc = pymupdf.open("pdf", shared)
         out = pymupdf.open()

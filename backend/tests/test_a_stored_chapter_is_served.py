@@ -48,6 +48,9 @@ def _fake_render(monkeypatch, *, cover_pages=1, body_pages=3):
         return 0.1
 
     monkeypatch.setattr(booklet_books.booklet_render, "to_pdf_balanced", render)
+    # The reader's cover is its own one-page render now, not page one of a full
+    # booklet: both paths have to be faked or the test silently calls WeasyPrint.
+    monkeypatch.setattr(booklet_books.booklet_render, "to_pdf_cover", render)
     booklet_books._BODIES.clear()
 
 
