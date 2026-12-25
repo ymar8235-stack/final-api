@@ -39,6 +39,12 @@ BRIEF_DEFAULTS = {
     "questions": True,
     "questions_per_chapter": 15,
     "question_types": ["short", "mcq"],
+    # How many of a chapter's questions must be markable: kind mcq, exactly four
+    # options, an answer_index, a page. The app's practice paper opens at five, so
+    # the floor clears five with margin rather than landing on it. It is beside the
+    # short-answer questions, not instead of them: those are the ones that teach,
+    # and they are what the model writes by default.
+    "mcq_floor": 8,
     "answer_key": True,
     "emphasis": [],  # topics the student wants expanded
     "skip": [],  # topics to leave out
@@ -46,6 +52,10 @@ BRIEF_DEFAULTS = {
     "book_terminology": True,  # keep the book's terms, explain them in Arabic
     "notes": "",
 }
+
+# The floor itself, named once so the brief, the prompt and a test read the same
+# number. Eight: the app opens the quiz at five.
+MCQ_FLOOR = 8
 
 DEPTH_WORDS = {
     "brief": "موجز: الفكرة والخلاصة، بلا تفاصيل",
@@ -80,6 +90,10 @@ def normalize(brief: dict | None) -> dict:
         out["questions_per_chapter"] = max(0, min(30, int(out["questions_per_chapter"])))
     except (TypeError, ValueError):
         out["questions_per_chapter"] = BRIEF_DEFAULTS["questions_per_chapter"]
+    try:
+        out["mcq_floor"] = max(0, min(int(out["mcq_floor"]), out["questions_per_chapter"]))
+    except (TypeError, ValueError, KeyError):
+        out["mcq_floor"] = min(MCQ_FLOOR, out["questions_per_chapter"])
     for key in ("emphasis", "skip", "question_types"):
         value = out.get(key) or []
         if isinstance(value, str):

@@ -285,6 +285,9 @@ QUESTIONS_PROMPT = """اكتب أسئلة فصل «{title_ar}» لمذكرة ا�
 {body}
 
 عدد الأسئلة: {questions_per_chapter}. الأنواع: {question_types}.
+من الـ {questions_per_chapter} دول، {mcq_floor} على الأقل يكونوا اختيار من متعدد بالشكل ده بالظبط:
+"kind": "mcq"، و"options" فيها أربع اختيارات بالظبط، و"answer_index" رقم الاختيار الصح من
+الصفر، و"page" صفحة الإجابة. الأسئلة القصيرة تفضل زي ما هي، والـ {mcq_floor} دول فوقها مش بدالها.
 
 رجّع JSON بالشكل ده بالحرف:
 {{
