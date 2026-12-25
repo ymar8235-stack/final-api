@@ -88,11 +88,23 @@ def test_a_granted_book_is_a_second_documents_row_on_the_same_blob(client, db, m
     assert again.json()["document_id"] == body["document_id"]
 
 
-def test_without_the_key_the_route_does_not_exist(client, db, monkeypatch):
+def test_without_the_key_the_route_refuses_with_401(client, db, monkeypatch):
+    """401, and it now arrives before the query string is looked at.
+
+    This route used to answer 404 for a caller with no key, on the theory that a
+    404 does not advertise the route. What it advertised instead was the request
+    itself: with the gate inside the handler, a missing `user_id` came back as a
+    422 naming the field - validation answering ahead of the credential check, on
+    the route that grants a book. The gate is now a router-level dependency, so
+    the key is compared before any parameter is validated, and a caller with no
+    key gets the same answer on every ops route.
+    """
     monkeypatch.setattr(get_settings(), "booklet_ops_key", "ops-secret")
     _, owner_profile = _account(client, db, "grant-nokey@example.com")
     document_id, _ = _book(db, owner_profile)
 
     res = client.post(f"/v1/ops/books/{document_id}/grant?user_id={uuid.uuid4()}")
 
-    assert res.status_code == 404
+    assert res.status_code == 401
+    # and the field is not named for a caller who never presented a key
+    assert "user_id" not in res.text

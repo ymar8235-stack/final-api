@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 
 from fastapi import FastAPI
@@ -36,7 +35,22 @@ def _mount_web_app(app: FastAPI) -> None:
     if not os.path.isdir(root):
         return
 
-    never_fallback = ("assets/", "canvaskit/", "icons/")
+    # Paths that are never the Flutter app, even when no route answers them. In
+    # production the schema and the docs pages are deliberately not mounted, and
+    # without this list the catch-all below turned that absence into a 200 with
+    # the app's HTML - a caller asking for the schema got a web page and a status
+    # code that said it worked. A path that does not exist has to say 404.
+    never_fallback = (
+        "assets/",
+        "canvaskit/",
+        "icons/",
+        "v1/",
+        "openapi.json",
+        "docs",
+        "redoc",
+        "health",
+        "version",
+    )
 
     class SpaStaticFiles(StaticFiles):
         async def get_response(self, path: str, scope):
@@ -60,6 +74,11 @@ def create_app() -> FastAPI:
         title="Final API",
         version="0.1.0",
         description="Arabic-first academic platform. API v1.",
+        # The schema is a map of every route on the service, the ops surface
+        # included: an anonymous GET /openapi.json answered 200 on the production
+        # host, which hands out a list of what to probe before anyone probes. It
+        # stays on everywhere else, where it is how the app is developed.
+        openapi_url="/openapi.json" if settings.env != "production" else None,
         docs_url="/docs" if settings.env != "production" else None,
         redoc_url=None,
     )
@@ -124,13 +143,11 @@ def create_app() -> FastAPI:
             "started_at": STARTED_AT,
             "prompt_version": getattr(booklet_prompts, "PROMPT_VERSION", "unknown"),
             "env": settings.env,
-            # The first eight hex characters of sha256 over the signing key. Not the
-            # key and not reversible to it: it exists so two boots, or two instances,
-            # can be told apart without anyone reading a secret. One value across a
-            # dozen fetches means one key; two values mean a session minted on one
-            # instance is refused by the other, which looks exactly like an expired
-            # token from the outside.
-            "jwt_key": hashlib.sha256(settings.jwt_secret.encode()).hexdigest()[:8],
+            # A fingerprint of the signing key used to live here. It is a one-way
+            # digest, not the key, but it let anyone with the page test a guessed
+            # secret offline and tell whether two instances shared one, and it was
+            # published anonymously on a production host. It is gone: telling two
+            # boots apart is worth less than not answering that question in public.
         }
 
     # Mounted last on purpose: a mount at "/" takes every path it is offered, so

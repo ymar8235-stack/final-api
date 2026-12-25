@@ -20,7 +20,7 @@ import hmac
 import traceback
 import uuid
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -47,6 +47,28 @@ def _draft_text(result: dict):
         if isinstance(draft, dict) and (draft.get("sections") or draft.get("intro")):
             return draft
     return None
+
+
+def require_service_key(x_service_key: str = Header(default="")) -> None:
+    """The one gate in front of the whole ops surface.
+
+    Attached at router level rather than per route, and that is the point: a
+    route's own parameters are validated after the dependencies that guard it, so
+    a request that forgot `user_id` used to be answered with a 422 that named the
+    missing field - request validation running ahead of any credential check, on a
+    route that grants a book. Every route here is behind this dependency, so no
+    request reaches a signature or a body model until the key has been compared.
+
+    A missing or wrong key answers 401. The per-route checks below still exist as
+    a second layer, and they keep answering 404 for an authorised caller asking
+    about a job that does not exist, which is a fact about the row, not the key.
+    """
+    if not _authorised(x_service_key):
+        raise HTTPException(
+            status_code=401,
+            detail="unauthorized",
+            headers={"WWW-Authenticate": "ServiceKey"},
+        )
 
 
 def _authorised(key: str) -> bool:
