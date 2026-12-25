@@ -59,7 +59,7 @@ def find_profile(db: Session) -> StudentProfile | None:
 def require_profile(db: Session) -> StudentProfile:
     profile = find_profile(db)
     if profile is None:
-        raise NotFound("no academic profile yet; create one at PUT /v1/me/academic-profile")
+        raise NotFound("لسه مفيش ملف دراسي محفوظ. كمّل بياناتك الدراسية الأول وبعدين جرّب تاني.")
     return profile
 
 

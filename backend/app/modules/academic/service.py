@@ -83,6 +83,18 @@ def add_subject(db: Session, payload: SubjectIn) -> Subject:
     term_index = payload.term_index or profile.current_term_index
     academic_year = payload.academic_year or profile.academic_year
 
+    if payload.course_id is not None:
+        # A catalogue id we do not have used to reach the foreign key and come back
+        # as an unhandled IntegrityError: a 500 where every other bad field is a 422
+        # with a sentence. Checked here so the student is told which field is wrong.
+        from app.modules.catalog.models import Course
+
+        if db.get(Course, payload.course_id) is None:
+            raise ValidationFailed(
+                "المادة دي مش في الكتالوج عندنا. اختار مادة من القائمة، "
+                "أو ضيفها باسمها من غير كود."
+            )
+
     duplicate = db.scalar(
         select(Subject.id).where(
             Subject.student_profile_id == profile.id,
@@ -92,7 +104,7 @@ def add_subject(db: Session, payload: SubjectIn) -> Subject:
         )
     )
     if duplicate:
-        raise Conflict("this subject is already in your list for that term")
+        raise Conflict("المادة دي موجودة عندك في الترم ده بالفعل.")
 
     subject = Subject(
         student_profile_id=profile.id,
