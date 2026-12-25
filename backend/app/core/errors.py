@@ -44,6 +44,13 @@ class Unavailable(AppError):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
 
+class Forbidden(AppError):
+    """The caller may not do this, whatever they send."""
+
+    code = "forbidden"
+    status_code = status.HTTP_403_FORBIDDEN
+
+
 class ValidationFailed(AppError):
     code = "validation_failed"
     status_code = 422

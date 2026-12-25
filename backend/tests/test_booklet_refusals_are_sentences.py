@@ -110,3 +110,24 @@ def test_an_empty_body_is_not_a_whole_book(client):
     res = client.post(f"/v1/library/documents/{document_id}/booklet", json={}, headers=headers)
     assert res.status_code == 422, res.text
     assert "whole_book" in res.json()["error"]["message"]
+
+
+def test_a_whole_book_from_a_client_is_forbidden(client):
+    """A whole book is an operator action, not something a phone can tap."""
+    headers = _student(client, email="whole-book@example.com")
+    res = client.post(
+        "/v1/library/documents",
+        files={"file": ("كتاب.pdf", FIXTURE.read_bytes() + b"\n% whole", "application/pdf")},
+        data={"kind": "textbook", "title": "كتاب"},
+        headers=headers,
+    )
+    assert res.status_code == 202, res.text
+    document_id = res.json()["document_id"]
+
+    res = client.post(
+        f"/v1/library/documents/{document_id}/booklet",
+        json={"whole_book": True},
+        headers=headers,
+    )
+    assert res.status_code == 403, res.text
+    assert res.json()["error"]["code"] == "forbidden"

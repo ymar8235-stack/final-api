@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.access import door
 from app.api.deps import student_db
 from app.core.config import get_settings
-from app.core.errors import Conflict, NotFound, Unavailable, ValidationFailed
+from app.core.errors import Conflict, Forbidden, NotFound, Unavailable, ValidationFailed
 from app.jobs.intake import intake_blob
 from app.modules.library import booklet_service, quality, render, storage
 from app.modules.library.models import BookletJob, ContentJob, Document, DocumentBlob
@@ -346,6 +346,16 @@ def _booklet_out(job: BookletJob, *, reused: bool = False) -> BookletJobOut:
     )
 
 
+def _operator(key: str) -> bool:
+    """Whether this request carries the booklet service key."""
+    import hmac
+
+    expected = (get_settings().booklet_ops_key or "").strip()
+    if not expected or not key:
+        return False
+    return hmac.compare_digest(key.strip(), expected)
+
+
 @router.post(
     "/documents/{document_id}/booklet",
     response_model=BookletJobOut,
@@ -355,6 +365,7 @@ def create_booklet(
     document_id: uuid.UUID,
     body: BookletRequest | None = None,
     db: Session = Depends(student_db),
+    x_service_key: str = Header("", alias="x-service-key"),
 ):
     """Ask for this document's booklet, or get the one that already exists.
 
@@ -367,11 +378,21 @@ def create_booklet(
     numbers that point at pages nobody read.
     """
     document = door.get_document(db, document_id)
-    if (body is None or body.chapter is None) and not (body and body.whole_book):
+    if body is not None and body.whole_book:
+        # A whole book is an operator action, not something a student taps on a
+        # phone: five chapters of a real textbook is tens of thousands of tokens,
+        # and the app's button sends an empty body today. Requiring the service
+        # key means no client can start one however it is deployed, in whatever
+        # order, and it does not depend on another lane shipping first.
+        if not _operator(x_service_key):
+            raise Forbidden(
+                "المذكرة الكاملة بتتعمل من عندنا مش من التطبيق. اطلب الفصل اللي عايزه."
+            )
+    elif body is None or body.chapter is None:
         # A missing chapter used to mean the whole book. Silence must not buy the
         # most expensive run in the system.
         raise ValidationFailed(
-            "حدد الفصل اللي عايزه، أو ابعت whole_book: true لو عايز المذكرة كلها."
+            "حدد الفصل اللي عايزه، أو ابطله وابعت whole_book: true بمفتاح الخدمة."
         )
     try:
         job, fresh = booklet_service.request(

@@ -94,4 +94,12 @@ def test_every_model_retired_reads_as_the_student_s_quota_sentence(monkeypatch):
         llm.retire(entry, llm.LLMHTTPError(CLOUDFLARE_DAILY, status=429))
     with pytest.raises(llm.LLMBudgetExhausted) as caught:
         llm.complete_json("اكتب")
-    assert "بكرة" in str(caught.value)
+    # Which sentence the student reads depends on the clock: a bucket that comes
+    # back on a later local day says «بكرة», and one that comes back today says how
+    # long. The test used to pin «بكرة» and failed at two in the morning, when the
+    # honest sentence was «بعد ٤٢٢ دقيقة». What must hold at any hour is that it is
+    # one of the two sentences a student can read, and never a provider error.
+    message = str(caught.value)
+    assert "بكرة" in message or "دقيقة" in message, message
+    assert "429" not in message and "AiError" not in message
+    assert caught.value.reset_at is not None
