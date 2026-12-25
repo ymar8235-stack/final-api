@@ -446,7 +446,19 @@ def get_booklet_chapter(
     Every claim arrives with its page as a number beside the document id, so a
     tap can open the book where the claim came from. The PDF stays the export and
     print artifact; this is the reading surface.
+
+    **The chapter comes from the job when the job is usable, and from the store
+    otherwise.** A chapter written by the fill is readable as a PDF and has no
+    finished job behind it, so keying this route to the job alone hid the quiz on
+    exactly the chapters we have.
     """
+    try:
+        payload = booklet_service.chapter_for(db, document_id, chapter)
+    except booklet_books.ChapterOnWrongPages as exc:
+        raise Conflict(exc.sentence) from exc
+    if payload is not None:
+        return payload
+
     job = booklet_service.get(db, document_id, chapter)
     if job is None:
         raise NotFound("no booklet has been asked for on this document")
@@ -454,10 +466,7 @@ def get_booklet_chapter(
         raise Conflict("المذكرة لسه بتتعمل، جرّب تاني بعد شوية.")
     if job.status == "failed":
         raise NotFound(job.error or "the booklet could not be built for this document")
-    payload = booklet_service.chapter_payload(job, document_id)
-    if payload is None:
-        raise NotFound("this job has no chapter content stored")
-    return payload
+    raise NotFound("this job has no chapter content stored")
 
 
 @router.get("/books/{blob_id}/chapters/{chapter_n}.pdf")

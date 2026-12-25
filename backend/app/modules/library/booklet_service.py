@@ -371,6 +371,61 @@ def chapter_payload(job: BookletJob, document_id: uuid.UUID) -> dict | None:
         # `chapters`; read it rather than telling the student there is none.
         stored = [c for c in ((job.result or {}).get("chapters") or []) if isinstance(c, dict)]
         chapter = stored[0] if stored else None
+    return payload_from_chapter(chapter, document_id)
+
+
+def chapter_for(
+    db: Session,
+    document_id: uuid.UUID,
+    chapter_n: int | None = None,
+    tier: str = "standard",
+) -> dict | None:
+    """The chapter the app reads, from whichever place actually has it.
+
+    **The job row first, then the stored chapter.** The PDF route has always
+    served from the store, so a chapter a student can open was already readable
+    while this route answered 404 for the same chapter, because the job behind it
+    had failed or been cancelled. That made the quiz unreachable on every chapter
+    that was written by the fill rather than by a finished job - which is most of
+    them - and the app reads this route for `question_count`.
+
+    So the order is the same one `booklet_books.stored()` uses: the exact thing
+    if it is usable, otherwise the real chapter for `(blob, chapter, tier)`. The
+    payload is identical either way; only the place it came from differs.
+    """
+    job = get(db, document_id, chapter_n)
+    if job is not None and job.status == "done":
+        payload = chapter_payload(job, document_id)
+        if payload is not None:
+            return payload
+
+    if chapter_n is None:
+        # Without a number there is nothing to look up in the store: a whole-book
+        # job that is not usable has no single chapter to fall back to.
+        return None
+
+    document = db.get(Document, document_id)
+    if document is None:
+        return None
+    blob = _blob_of(db, document)
+    if blob is None:
+        return None
+
+    from app.modules.library import booklet_books  # local: keeps import order free
+    from final_engine import booklet_spec
+
+    tiers = [tier] + [t for t in booklet_spec.QUALITY_TIERS if t != tier]
+    for candidate in tiers:
+        try:
+            chapter = booklet_books.stored(db, blob.id, chapter_n, candidate)
+        except booklet_books.ChapterNotStored:
+            continue
+        return payload_from_chapter(chapter, document_id)
+    return None
+
+
+def payload_from_chapter(chapter: dict | None, document_id: uuid.UUID) -> dict | None:
+    """One payload shape, whichever place the chapter came from."""
     if not chapter:
         return None
     return {
