@@ -128,6 +128,36 @@ def add_subject(db: Session, payload: SubjectIn) -> Subject:
     return subject
 
 
+def list_assessments(db: Session, subject_id: uuid.UUID) -> list[Assessment]:
+    """The caller's assessments for one subject, soonest first.
+
+    A subject that is not the caller's is a 404, not an empty list: "no exam
+    scheduled" and "not your subject" are different answers and the plan screen
+    shows them differently. `get_subject` decides which, under the same policy the
+    POST beside this uses.
+    """
+    door.get_subject(db, subject_id)
+    return list(
+        db.scalars(
+            select(Assessment)
+            .where(Assessment.subject_id == subject_id)
+            .order_by(Assessment.due_at.asc().nulls_last(), Assessment.kind)
+        )
+    )
+
+
+def list_sessions(db: Session, subject_id: uuid.UUID) -> list[ClassSession]:
+    """The caller's weekly sessions for one subject, in the order a week runs."""
+    door.get_subject(db, subject_id)
+    return list(
+        db.scalars(
+            select(ClassSession)
+            .where(ClassSession.subject_id == subject_id)
+            .order_by(ClassSession.weekday, ClassSession.starts_at)
+        )
+    )
+
+
 def add_session(db: Session, subject_id: uuid.UUID, payload: SessionIn) -> ClassSession:
     subject = door.get_subject(db, subject_id)
     session = ClassSession(subject_id=subject.id, **payload.model_dump())

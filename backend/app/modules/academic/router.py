@@ -48,6 +48,23 @@ def add_subject(payload: SubjectIn, db: Session = Depends(student_db)) -> Subjec
     return SubjectOut.model_validate(service.add_subject(db, payload))
 
 
+@router.get("/subjects/{subject_id}/assessments", response_model=list[AssessmentOut])
+def get_assessments(subject_id: uuid.UUID, db: Session = Depends(student_db)) -> list[AssessmentOut]:
+    """What the app can write, it can read back.
+
+    A plan built from a real exam date needs that date back, and until this route
+    existed the app could create an assessment and never see it again - a write
+    with no reader is the same dead path as a function nothing calls.
+    """
+    return [AssessmentOut.model_validate(a) for a in service.list_assessments(db, subject_id)]
+
+
+@router.get("/subjects/{subject_id}/sessions", response_model=list[SessionOut])
+def get_sessions(subject_id: uuid.UUID, db: Session = Depends(student_db)) -> list[SessionOut]:
+    """The student's week for one subject: what has already been scheduled."""
+    return [SessionOut.model_validate(s) for s in service.list_sessions(db, subject_id)]
+
+
 @router.post(
     "/subjects/{subject_id}/sessions",
     response_model=SessionOut,
