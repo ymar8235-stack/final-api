@@ -63,3 +63,36 @@ more than one provider. Two levers, both outside this file:
 2. **Measure before optimising the prompts.** The section call is already scoped
    to its topic's pages; the whole-chapter calls (`UNDERSTAND`, the planner) are
    where the tokens go, and the numbers now travel with the job.
+
+## The wall, measured on 2026-12-25
+
+Not a projection. The Cloudflare account's 10,000 free neurons were spent before
+midnight and the bucket retired until `2026-12-26T00:00Z`; every chapter built
+after that went through `gemini-3.5-flash-lite` alone, with `gemini-3.8-flash`
+answering 503 and then timing out.
+
+The chapter gate refused the first chapter that flash-lite wrote on its own. The
+fill row (`booklet_fill_jobs`, job `56cb2151-d75c-42aa-a6c0-43765966f687`,
+chapter 3 of blob `2abb8f7d-be53-4f63-9a1f-e2088b2a1941`, 2026-12-25 08:50 EET)
+came back `failed` with:
+
+    stopped: chapter 3: NothingToShip: الكتاب اتقرا، بس مفيش فصل عدّى مراجعة المحتوى
+
+That is the gate working: the chapter was read, written, and then refused because
+it did not pass the content review. Nothing was stored, and the cost of the
+attempt stayed on the row.
+
+**So the capacity of this product is not "two to four books a day, plus unlimited
+flash-lite". It is two to four books a day, and zero once the daily neurons are
+spent.** The weakest rung does not extend the day; it fails the gate.
+
+The numbers that go with it, from the same day: a chapter on the mixed pool cost
+22 calls and about 400 seconds (chapter 3, before the quota ran out); a chapter on
+flash-lite cost 11 calls and about 124 seconds (chapter 2, `calls: 11,
+neurons: 0` - gemini reports no neurons, which is the honest kind of zero).
+
+**What that means for a library.** A booklet for every subject of every faculty is
+not reachable on free tiers. It needs either paid capacity, or a per-chapter cost
+far below a chapter-wide model call, or both. The chapter cache below is the only
+lever in this file that changes the arithmetic rather than the queue: it makes the
+first chapter of a book the expensive one and every student after it free.
