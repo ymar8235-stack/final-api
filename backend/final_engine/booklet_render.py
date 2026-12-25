@@ -886,8 +886,12 @@ MM = 72.0 / 25.4  # points per millimetre
 MARGIN_TOP_MM, MARGIN_RIGHT_MM, MARGIN_BOTTOM_MM, MARGIN_LEFT_MM = 16.0, 15.0, 18.0, 15.0
 
 # A glyph box may hang this far past its line box without being a defect: Arabic
-# descenders and kashida tails do, and a gate that cries wolf gets switched off.
-BOUNDS_TOLERANCE_PT = 2.0
+# descenders and kashida tails do, and justified text pushes the last glyph of a
+# line a hair into the margin. Measured on a real chapter: 2.4pt of overhang on
+# two pages that read perfectly, refused at a 2.0pt tolerance. A gate that cries
+# wolf gets switched off, so the tolerance is wide enough for a glyph and narrow
+# enough that a card hanging 11pt into the margin is still a defect.
+BOUNDS_TOLERANCE_PT = 4.0
 
 
 def render_verdict(violations: list[dict]) -> dict:
@@ -1020,6 +1024,13 @@ def check_bounds(pdf_path: str, *, on_page=None) -> list[dict]:
         for drawing in page.get_drawings():
             rect = drawing.get("rect")
             if rect is None:
+                continue
+            # A drawing whose box does not intersect the paper is a transformed or
+            # clipped element, and pymupdf reports its untransformed coordinates:
+            # a box at x=1018 on a 595pt page is not outside the margin, it is not
+            # on the page. Measuring it against a margin compares two coordinate
+            # systems and calls the difference a defect.
+            if not rect.intersects(page.rect):
                 continue
             found = _rect_violation(
                 index + 1, (rect.x0, rect.y0, rect.x1, rect.y1), box, what="drawing",

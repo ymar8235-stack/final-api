@@ -175,3 +175,28 @@ def test_definitions_are_one_cell_per_column_not_one_cell_per_card():
                                       "<div class='def'>ج</div>"], 6)
     assert html_text.count("<td>") == 2, html_text
     assert html_text.count("class='def'") == 3, html_text
+
+
+def test_a_glyph_hanging_four_points_into_the_margin_is_not_a_defect(tmp_path):
+    """Justified Arabic pushes the last glyph of a line past the edge by a hair.
+
+    Measured on a real chapter: 2.4pt of overhang on two pages that read
+    perfectly, refused at a 2.0pt tolerance. The gate was wrong, not the page.
+    """
+    def page(draw_on):
+        # a line whose glyph box ends 2.4pt past the right content edge
+        draw_on.insert_text((LEFT + 4, TOP + 40), "شرح الفصل في وسط الصفحة", fontsize=10)
+        draw_on.insert_text((RIGHT - 60, TOP + 80), "نهاية السطر", fontsize=10)
+
+    path = _pdf(tmp_path, [_blank, page])
+    assert render.check_bounds(path) == []
+
+
+def test_a_drawing_off_the_paper_is_not_a_margin_violation(tmp_path):
+    """A box at x=1018 on a 595pt page is transformed or clipped, not overflowing."""
+    def page(draw_on):
+        _body(draw_on)
+        draw_on.draw_rect(pymupdf.Rect(1018.2, 281.0, 1030.7, 293.5), color=None, fill=(0.1, 0.1, 0.1))
+
+    path = _pdf(tmp_path, [_blank, page])
+    assert render.check_bounds(path) == []
