@@ -82,6 +82,14 @@ That is the gate working: the chapter was read, written, and then refused becaus
 it did not pass the content review. Nothing was stored, and the cost of the
 attempt stayed on the row.
 
+**It was not refused because it was flash-lite.** The same chapter 3 passed the
+same gate at 06:0x tonight on flash-lite, and failed it at 08:50 on flash-lite: same
+model, same book, same chapter, different answer, because the prose was sampled
+twice and only one of the samples was good enough. The gate's verdict on this rung
+is variable, and that is the fact that matters, because it turns a quota into a
+rate - the ceiling is not "two to four books a day", it is two to four books a day
+divided by whatever fraction of attempts get admitted.
+
 **So the capacity of this product is not "two to four books a day, plus unlimited
 flash-lite". It is two to four books a day, and zero once the daily neurons are
 spent.** The weakest rung does not extend the day; it fails the gate.
