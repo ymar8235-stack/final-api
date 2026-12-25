@@ -71,6 +71,13 @@ UNIVERSITIES = [
         "city": "أسيوط",
     },
     {
+        "slug": "al-azhar-university",
+        "name_ar": "جامعة الأزهر",
+        "name_en": "Al-Azhar University",
+        "kind": "public",
+        "city": "القاهرة",
+    },
+    {
         "slug": "helwan-university",
         "name_ar": "جامعة حلوان",
         "name_en": "Helwan University",
@@ -176,6 +183,50 @@ STRUCTURE = {
                 },
             },
         },
+    },
+    # Al-Azhar: the Cairo faculties, with the official Arabic names. Only the
+    # Faculty of Commerce (boys) has its departments here, because those five are
+    # the ones published on the faculty's own site; a faculty without a department
+    # list still works - the wizard saves a profile without one.
+    "al-azhar-university": {
+        "commerce-boys": {
+            "name_ar": "كلية التجارة (بنين)",
+            "name_en": "Faculty of Commerce (Boys)",
+            "departments": {
+                "accounting": {"name_ar": "قسم المحاسبة", "name_en": "Accounting", "programmes": []},
+                "business-administration": {
+                    "name_ar": "قسم إدارة الأعمال",
+                    "name_en": "Business Administration",
+                    "programmes": [],
+                },
+                "economics": {"name_ar": "قسم الاقتصاد", "name_en": "Economics", "programmes": []},
+                "statistics": {"name_ar": "قسم الإحصاء", "name_en": "Statistics", "programmes": []},
+                "insurance": {"name_ar": "قسم التأمين", "name_en": "Insurance", "programmes": []},
+            },
+        },
+        "sharia-and-law": {"name_ar": "كلية الشريعة والقانون", "name_en": "Sharia and Law", "departments": {}},
+        "usul-al-din": {"name_ar": "كلية أصول الدين", "name_en": "Usul al-Din", "departments": {}},
+        "arabic-language": {"name_ar": "كلية اللغة العربية", "name_en": "Arabic Language", "departments": {}},
+        "engineering": {"name_ar": "كلية الهندسة", "name_en": "Engineering", "departments": {}},
+        "pharmacy": {"name_ar": "كلية الصيدلة", "name_en": "Pharmacy", "departments": {}},
+        "dentistry": {"name_ar": "كلية طب الأسنان", "name_en": "Dentistry", "departments": {}},
+        "science": {"name_ar": "كلية العلوم", "name_en": "Science", "departments": {}},
+        "agriculture": {"name_ar": "كلية الزراعة", "name_en": "Agriculture", "departments": {}},
+        "education": {"name_ar": "كلية التربية", "name_en": "Education", "departments": {}},
+        "media": {"name_ar": "كلية الإعلام", "name_en": "Media", "departments": {}},
+        "languages-and-translation": {
+            "name_ar": "كلية اللغات والترجمة",
+            "name_en": "Languages and Translation",
+            "departments": {},
+        },
+        "islamic-and-arabic-studies": {
+            "name_ar": "كلية الدراسات الإسلامية والعربية",
+            "name_en": "Islamic and Arabic Studies",
+            "departments": {},
+        },
+        "islamic-call": {"name_ar": "كلية الدعوة الإسلامية", "name_en": "Islamic Call", "departments": {}},
+        "nursing": {"name_ar": "كلية التمريض", "name_en": "Nursing", "departments": {}},
+        "human-studies": {"name_ar": "كلية الدراسات الإنسانية", "name_en": "Human Studies", "departments": {}},
     },
     "ain-shams-university": {
         "engineering": {
