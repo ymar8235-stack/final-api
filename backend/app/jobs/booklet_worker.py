@@ -35,6 +35,7 @@ import argparse
 import json
 import os
 import tempfile
+import threading
 import time
 import traceback
 import uuid
@@ -351,12 +352,33 @@ def record_plan(
         session.commit()
 
 
+# A heartbeat that can block the thing it is watching is worse than no heartbeat.
+# The first version of `_touch` opened a session on the model-call path, and a
+# job stopped dead after two successful calls with no error: a write waiting on a
+# pooler that had closed its connection is minutes of silence, and it was inside
+# the beat. So the beat never touches the call path: at most one write every
+# TOUCH_SECONDS, on a daemon thread nobody waits for.
+TOUCH_SECONDS = 20.0
+_TOUCH_LOCK = threading.Lock()
+_LAST_TOUCH: dict[str, float] = {}
+
+
 def _touch(job_id: uuid.UUID) -> None:
-    """Say the job is alive without saying anything else.
+    """Say the job is alive without saying anything else, and without blocking.
 
     The stage and the percentage do not move: a number that jumps while the work
     has not advanced is its own lie. The timestamp is the signal.
     """
+    key = str(job_id)
+    now = time.time()
+    with _TOUCH_LOCK:
+        if now - _LAST_TOUCH.get(key, 0.0) < TOUCH_SECONDS:
+            return
+        _LAST_TOUCH[key] = now
+    threading.Thread(target=_touch_now, args=(job_id,), name="booklet-touch", daemon=True).start()
+
+
+def _touch_now(job_id: uuid.UUID) -> None:
     try:
         with _session() as session:
             session.execute(

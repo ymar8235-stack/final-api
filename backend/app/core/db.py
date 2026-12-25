@@ -46,12 +46,25 @@ class Base(DeclarativeBase):
 @lru_cache
 def get_engine() -> Engine:
     settings = get_settings()
+    # A write to a pooler that has already closed the socket must fail in seconds,
+    # not wait on TCP for minutes. `pool_pre_ping` catches a dead connection
+    # before it is handed out; `tcp_user_timeout` is what bounds the case it
+    # cannot see - a connection that dies while a statement is being sent - and
+    # a worker that waits forever on a socket is how a job goes silent with no
+    # error anywhere.
     return create_engine(
         settings.database_url,
         pool_size=settings.db_pool_size,
         pool_pre_ping=True,
         echo=settings.db_echo,
         future=True,
+        connect_args={
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
+            "tcp_user_timeout": 30_000,
+        },
     )
 
 

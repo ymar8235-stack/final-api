@@ -107,3 +107,30 @@ def test_only_one_job_runs_at_a_time_across_worker_processes(client, db, monkeyp
     db.commit()
     claimed = booklet_worker.claim()
     assert claimed is not None and claimed.id == queued
+
+
+def test_the_heartbeat_never_blocks_the_call_path(monkeypatch):
+    """A heartbeat that can block the thing it is watching is worse than none.
+
+    The first `_touch` opened a session on the model-call path, and a job stopped
+    dead after two successful calls with no error: a write waiting on a pooler
+    that had closed its connection is minutes of silence, and it was inside the
+    beat. So the beat throttles itself and hands the write to a daemon thread.
+    """
+    import time as _time
+
+    import app.jobs.booklet_worker as worker
+
+    writes = {"n": 0}
+    monkeypatch.setattr(worker, "_touch_now", lambda job_id: writes.__setitem__("n", writes["n"] + 1))
+    monkeypatch.setattr(worker, "TOUCH_SECONDS", 0.05)
+    worker._LAST_TOUCH.clear()
+
+    job_id = __import__("uuid").uuid4()
+    started = _time.time()
+    for _ in range(5):
+        worker._touch(job_id)
+    assert _time.time() - started < 0.05, "the beat must not wait on the write"
+
+    _time.sleep(0.3)  # the daemon threads land
+    assert writes["n"] == 1, writes  # throttled: five beats, one write
