@@ -173,9 +173,19 @@ def claim() -> BookletJob | None:
                 "WHERE id = (SELECT id FROM booklet_jobs WHERE status = 'queued' "
                 "  AND (result->>'not_before' IS NULL "
                 "       OR (result->>'not_before')::timestamptz <= now()) "
+                # One job at a time, across every worker process. Two instances
+                # each claimed one and rendered at once on a 512MB instance, and
+                # the render sat at 85% for minutes: memory is the scarce
+                # resource here, not tokens. A row that has stopped moving does
+                # not hold the queue - the watchdog fails it within the same
+                # STALL_SECONDS - so a wedged job cannot block the next student.
+                "  AND NOT EXISTS (SELECT 1 FROM booklet_jobs r "
+                "    WHERE r.status = 'running' "
+                "      AND r.updated_at > now() - CAST(:stall || ' seconds' AS interval)) "
                 "  ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
                 "RETURNING id"
-            )
+            ),
+            {"stall": int(STALL_SECONDS)},
         ).first()
         session.commit()
         if row is None:

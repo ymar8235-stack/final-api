@@ -78,3 +78,32 @@ def test_a_job_with_no_progress_for_fifteen_minutes_fails_with_a_reason(client, 
         text("SELECT status FROM booklet_jobs WHERE id = :i"), {"i": fresh}
     ).scalar_one()
     assert still_running == "running"
+
+
+def test_only_one_job_runs_at_a_time_across_worker_processes(client, db, monkeypatch):
+    """Two instances each claimed a job and rendered at once on a 512MB box.
+
+    Memory is the scarce resource here, not tokens, and the failure it produces
+    is a render that sits at 85% for minutes. A row that has stopped moving does
+    not hold the queue: the watchdog fails it within STALL_SECONDS, so a wedged
+    job cannot block the next student.
+    """
+    from app.core.db import _session_factory
+
+    document_id, profile_id = _setup(client, db, "one-at-a-time@example.com")
+    queued = _job(db, document_id, profile_id, chapter_n=1, status="queued")
+    _job(db, document_id, profile_id, chapter_n=2, status="queued")
+    running = _job(db, document_id, profile_id, chapter_n=3, age_minutes=1)
+    db.commit()
+
+    monkeypatch.setattr(booklet_worker, "_session", _session_factory())
+    assert booklet_worker.claim() is None, "a fresh running job must hold the queue"
+
+    # the same row, now stale: it stops holding the queue
+    db.execute(
+        text("UPDATE booklet_jobs SET updated_at = now() - interval '30 minutes' WHERE id = :i"),
+        {"i": running},
+    )
+    db.commit()
+    claimed = booklet_worker.claim()
+    assert claimed is not None and claimed.id == queued
