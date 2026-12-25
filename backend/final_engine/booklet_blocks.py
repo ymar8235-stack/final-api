@@ -76,11 +76,18 @@ def topic(n: int, title: str, blocks: list[dict]) -> dict:
 
 
 def question(n: int, kind: str, stem: str, *, options: list[str] | None = None,
-             answer: str = "") -> dict:
+             answer: str = "", page=None) -> dict:
+    """One question, with the page it came from.
+
+    The page is what proves the question belongs to this chapter: a question
+    citing page 140 in a chapter that runs 8-23 did not come from that chapter.
+    Without it the filter that drops such a question could never fire, which made
+    it a comment that looked like a check.
+    """
     if kind not in QUESTION_KINDS:
         raise SchemaError([f"unknown question kind {kind!r}"])
     return {"n": n, "kind": kind, "tag": QUESTION_TAGS[kind], "stem": stem,
-            "options": list(options or []), "answer": answer}
+            "options": list(options or []), "answer": answer, "page": page}
 
 
 ORDINALS = ("الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع",

@@ -1435,13 +1435,14 @@ def _questions_from_the_book(
     pages_text: dict[int, str],
     brief: dict,
     want: int,
-) -> tuple[dict, int, list[dict]]:
-    """Replace the model's questions with the book's, keeping the chapter if not.
+) -> tuple[dict, int, list[dict], str]:
+    """Replace the model's questions with the book's, and never leave none.
 
     The model explains; the book supplies the questions. If the book's range
-    cannot produce a usable set the model's own questions stay, because a chapter
-    with no questions is worse than one whose questions were written rather than
-    lifted.
+    cannot produce a usable set the model's own questions stay, and if it has none
+    - because the writer was told not to write any - the model writes them in one
+    call on the chapter's own prose. The fourth value says which path produced the
+    set, so the record never leaves a chapter with no questions and no reason.
     """
     start = chapter.get("page_start")
     end = chapter.get("page_end")
@@ -1454,14 +1455,39 @@ def _questions_from_the_book(
         page_start=start,
         page_end=end,
     )
-    if len(questions) < 5:
-        return chapter, 0, dropped
-    replaced = dict(chapter)
-    replaced["questions"] = questions
-    replaced["answer_key"] = " | ".join(
-        f"({q['n']}: {q['a'][:60]})" for q in questions if q.get("a")
+    if len(questions) >= 5:
+        replaced = dict(chapter)
+        replaced["questions"] = questions
+        replaced["answer_key"] = " | ".join(
+            f"({q['n']}: {q['a'][:60]})" for q in questions if q.get("a")
+        )
+        return replaced, len(questions), dropped, "book"
+
+    # The book's bank came up short. A chapter with no questions renders, admits,
+    # and cannot feed «امتحن نفسك»: a student taps it and the product looks broken.
+    # The writer was told not to write any because the book was supposed to supply
+    # them, so the fallback is one call, on the chapter's own prose, and the report
+    # names which path produced the set.
+    existing = [q for q in (chapter.get("questions") or []) if isinstance(q, dict)]
+    if len(existing) >= 5:
+        return chapter, len(existing), dropped, "model"
+    generated, gen_dropped = book_questions(
+        title_ar=chapter.get("title_ar") or "",
+        body=body,
+        brief={**brief, "questions_per_chapter": want},
+        want=want,
+        page_start=start,
+        page_end=end,
     )
-    return replaced, len(questions), dropped
+    dropped = list(dropped) + list(gen_dropped)
+    if generated:
+        replaced = dict(chapter)
+        replaced["questions"] = generated
+        replaced["answer_key"] = " | ".join(
+            f"({q['n']}: {q['a'][:60]})" for q in generated if q.get("a")
+        )
+        return replaced, len(generated), dropped, "model"
+    return chapter, 0, dropped, "none"
 
 
 def build_booklet(
@@ -1615,13 +1641,16 @@ def build_booklet(
             dropped.append({"n": span["n"], "reason": "failed verification", "failures": report["failures"][:5]})
             continue
         if questions_from_book and chapter is not None:
-            chapter, lifted, q_dropped = _questions_from_the_book(
+            chapter, lifted, q_dropped, q_source = _questions_from_the_book(
                 chapter,
                 pages_text=pages_text,
                 brief=brief,
                 want=int(questions_wanted or brief.get("questions_per_chapter") or 15),
             )
             report["questions_from_book"] = lifted
+            # book, model, or none: a chapter that reached the store with no
+            # questions is a defect somebody can see in the record
+            report["questions_source"] = q_source
             if lifted:
                 report["questions_shortfall"] = max(
                     0,
@@ -1702,6 +1731,18 @@ def build_booklet(
             "blocking": sum(len(r.get("blocking") or []) for r in reports),
             "failures": sum(len(r["failures"]) for r in reports),
             "warnings": sum(len(r.get("warnings") or []) for r in reports),
+            # which path produced each chapter's questions, and how many: a
+            # chapter that reached the store with none is a defect somebody can
+            # see in the row instead of a quiz that silently cannot start
+            "questions": [
+                {
+                    "chapter": r.get("chapter"),
+                    "source": r.get("questions_source"),
+                    "count": r.get("questions_from_book"),
+                }
+                for r in reports
+                if r.get("questions_source")
+            ],
             "readability_fixed": sum(int(r.get("readability_fixed") or 0) for r in reports),
             "duplicates_removed": sum(int(r.get("duplicates_removed") or 0) for r in reports),
             "dropped": dropped,
@@ -1977,6 +2018,9 @@ def write_chapter_blocks(
                     stem,
                     options=options,
                     answer=str(q.get("a") or ""),
+                    # the page the model says the answer is on: it is what lets the
+                    # range filter below do the job it advertises
+                    page=q.get("page"),
                 )
             )
 

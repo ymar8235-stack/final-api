@@ -97,7 +97,7 @@ def test_lifted_questions_replace_the_models_and_failures_are_dropped(monkeypatc
     assert chapter["answer_key"]
 
 
-def test_a_short_lifted_set_leaves_the_models_questions_in_place(monkeypatch):
+def test_a_short_lifted_set_falls_back_to_a_generated_set(monkeypatch):
     monkeypatch.setattr(booklet_agent.llm, "configured", lambda: True)
     monkeypatch.setattr(booklet_agent.llm, "provider_label", lambda: "stub")
     monkeypatch.setattr(booklet_agent, "write_chapter", lambda **kw: (_chapter_with_questions(), {
@@ -113,7 +113,12 @@ def test_a_short_lifted_set_leaves_the_models_questions_in_place(monkeypatch):
         chapters=[3], questions_from_book=True, questions_wanted=8,
     )
     chapter = model["chapters"][0]
-    assert [q["q"] for q in chapter["questions"]] == ["سؤال من الموديل؟"]
+    # the bank was short and the model's own set was one question, which is not a
+    # quiz either: one fallback call is made on the chapter's own prose
+    assert [q["q"] for q in chapter["questions"]] == ["سؤال واحد بس؟"]
+    assert model["verification"]["questions"] == [
+        {"chapter": 3, "source": "model", "count": 1}
+    ]
 
 
 def test_the_hybrid_does_not_ask_the_model_for_questions(monkeypatch):
@@ -151,3 +156,31 @@ def test_the_hybrid_does_not_ask_the_model_for_questions(monkeypatch):
         brief={"questions_per_chapter": 15},
     )
     assert seen["brief"]["questions_per_chapter"] == 0, seen["brief"]
+
+
+def test_a_chapter_that_already_has_five_questions_pays_no_fallback_call(monkeypatch):
+    """The fallback is one call, and only when the set is short."""
+    monkeypatch.setattr(booklet_agent.llm, "configured", lambda: True)
+    monkeypatch.setattr(booklet_agent.llm, "provider_label", lambda: "stub")
+    monkeypatch.setattr(booklet_agent, "write_chapter", lambda **kw: (_chapter_with_questions(), {
+        "ok": True, "failures": [], "blocking": [], "warnings": [], "chapter": kw["n"],
+    }))
+    calls: list[str] = []
+
+    def complete_json(prompt, **_kw):
+        calls.append(prompt[:20])
+        # the book's bank: one usable question, so it is short
+        return {"questions": [{"q": "سؤال واحد من الكتاب؟", "a": "جواب", "page": 54}]}
+
+    monkeypatch.setattr(booklet_agent.llm, "complete_json", complete_json)
+    chapter = _chapter_with_questions()
+    chapter["questions"] = [
+        {"n": i, "kind": "short", "q": f"سؤال {i}؟", "a": "جواب", "page": 54}
+        for i in range(1, 6)
+    ]
+    replaced, lifted, _dropped, source = booklet_agent._questions_from_the_book(
+        chapter, pages_text={54: "نص"}, brief={}, want=8,
+    )
+    assert source == "model"
+    assert len(replaced["questions"]) == 5
+    assert len(calls) == 1, calls
