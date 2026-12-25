@@ -101,28 +101,44 @@ def _on_wrong_pages(db: Session, blob_id: uuid.UUID, chapter: dict) -> bool:
 
 
 def stored(db: Session, blob_id: uuid.UUID, chapter_n: int, tier: str) -> dict:
-    """The stored chapter for the current prompts, or raise ChapterNotStored.
+    """The stored chapter for this key, or raise ChapterNotStored.
 
-    `prompt_version` is part of the key on purpose: a chapter written by older
-    prompts is not out of date, it is unreachable, so it is never served as if the
-    current prompts had written it.
+    **Exact prompt version first, then the newest row for `(blob, chapter, tier)`
+    whatever version wrote it.** The fallback is deliberate and it is what makes
+    improving a prompt possible: `prompt_version` is a digest of every prompt body,
+    so a one-line edit used to make every stored chapter unreachable until the fill
+    rewrote it - a quality improvement turned into a library-wide outage, and the
+    better the prompts got the more chapters went dark.
+
+    Serving a real chapter produced by an older prompt beats serving a blank screen
+    every time, and the row keeps the version that produced it, so staleness is
+    visible in the data rather than hidden by a 404.
     """
     if tier not in booklet_spec.QUALITY_TIERS:
         raise ValueError(f"unknown tier {tier!r}")
-    row = db.scalars(
-        select(BookletChapter)
-        .where(
+
+    def _newest(*, exact: bool):
+        statement = select(BookletChapter).where(
             BookletChapter.blob_id == blob_id,
             BookletChapter.chapter_n == chapter_n,
             BookletChapter.quality_tier == tier,
-            BookletChapter.prompt_version == _prompt_version(),
             BookletChapter.status == "done",
         )
-        .order_by(BookletChapter.updated_at.desc())
-    ).first()
+        if exact:
+            statement = statement.where(
+                BookletChapter.prompt_version == _prompt_version()
+            )
+        return db.scalars(
+            statement.order_by(BookletChapter.updated_at.desc())
+        ).first()
+
+    row = _newest(exact=True) or _newest(exact=False)
     if row is None or not row.chapter:
         raise ChapterNotStored(chapter_n, tier)
     chapter = dict(row.chapter)
+    # the version that actually wrote this chapter, so a caller caches it under the
+    # key it belongs to and an older row cannot shadow a newer one
+    chapter["prompt_version"] = row.prompt_version
     if _on_wrong_pages(db, blob_id, chapter):
         # The row stays where it is. A row that is deleted and then fails to
         # rebuild leaves a student with a 404 where a chapter used to be.
@@ -151,7 +167,9 @@ def _model(chapter: dict, *, student: str, title_ar: str, source_pages: int,
 def body(chapter: dict, *, blob_id: uuid.UUID, title_ar: str, source_pages: int,
          book_title: str, tier: str, chapter_n: int) -> bytes:
     """The chapter's pages, with no student anywhere in them."""
-    key = booklet_store.store_key(blob_id, chapter_n, tier, _prompt_version())
+    key = booklet_store.store_key(
+        blob_id, chapter_n, tier, str(chapter.get("prompt_version") or _prompt_version())
+    )
     with _BODIES_LOCK:
         cached = _BODIES.get(key)
     if cached is not None:
