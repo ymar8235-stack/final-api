@@ -193,12 +193,33 @@ def fill_book(
 ) -> dict:
     """Write this book's chapters into the store, once, for every student.
 
-    An operator action, not a student request: it is minutes of model work and it
-    writes rows every reader of the book is served from. `standard` only, because
-    the other tiers are written the first time somebody asks for one.
+    An operator action, not a student request: it is minutes of model work per
+    chapter and it writes rows every reader of the book is served from.
+    `standard` only, because the other tiers are written the first time somebody
+    asks for one.
+
+    It returns the fill row rather than the fill's result. A chapter is minutes
+    and a book is hours, and a handler that outlives the caller's connection is
+    not a design; the run is polled at `GET /v1/ops/books/fills/{job_id}`.
     """
     if not _authorised(x_service_key):
         raise NotFound("no such book")
-    from app.jobs.booklet_fill_run import fill_book as run_fill
+    from app.jobs.booklet_fill_run import start_fill
 
-    return run_fill(document_id, max_chapters=max_chapters)
+    job = start_fill(document_id, max_chapters=max_chapters)
+    if job.get("error"):
+        raise NotFound("no such book")
+    return job
+
+
+@router.get("/books/fills/{job_id}")
+def fill_status(job_id: uuid.UUID, x_service_key: str = Header(default="")) -> dict:
+    """What the fill did, and whether the process doing it is still alive."""
+    if not _authorised(x_service_key):
+        raise NotFound("no such fill")
+    from app.jobs.booklet_fill_run import job_status
+
+    job = job_status(job_id)
+    if job.get("error"):
+        raise NotFound("no such fill")
+    return job

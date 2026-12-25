@@ -519,3 +519,66 @@ class BookletJob(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class BookletFillJob(Base):
+    """One fill of one book's store: the ops action, as a row instead of a request.
+
+    A chapter is minutes of model work and a book is hours of it, so the fill
+    cannot live inside the request that starts it. The route inserts this row and
+    returns it, a thread claims the row, and an operator polls the same row. The
+    alternative - a synchronous handler that outlives the client connection - only
+    works by accident of the framework and dies at the first proxy timeout.
+
+    `written` and `refused` are the run's own record, kept on the row because
+    "what did it do" has to outlive the process that did it, and because a refused
+    chapter's cost is part of the book's real cost.
+
+    `heartbeat_at` is the stall signal. A row that is `running` with a heartbeat
+    older than a few minutes is a dead process, not a slow chapter, and saying so
+    is cheaper than a watchdog guessing.
+    """
+
+    __tablename__ = "booklet_fill_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','done','failed')", name="ck_booklet_fill_jobs_status"
+        ),
+        CheckConstraint(
+            "max_chapters IS NULL OR max_chapters >= 1", name="ck_booklet_fill_jobs_max"
+        ),
+        Index("ix_booklet_fill_jobs_document", "document_id"),
+        # One live fill per book: a second request joins the run already going
+        # instead of paying for the same chapters twice.
+        Index(
+            "uq_booklet_fill_jobs_live",
+            "document_id",
+            unique=True,
+            postgresql_where=sa_text("status IN ('queued','running')"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="CASCADE"), nullable=False
+    )
+    tier: Mapped[str] = mapped_column(String(20), nullable=False, server_default="standard")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="queued")
+    max_chapters: Mapped[int | None] = mapped_column(Integer)
+    written: Mapped[list | None] = mapped_column(JSONB, server_default=sa_text("'[]'::jsonb"))
+    refused: Mapped[list | None] = mapped_column(JSONB, server_default=sa_text("'[]'::jsonb"))
+    # Why the loop stopped early, in the loop's own words. NULL means it ran out
+    # of chapters instead of out of luck.
+    stopped: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

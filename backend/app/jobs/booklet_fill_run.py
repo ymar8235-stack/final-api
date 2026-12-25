@@ -26,12 +26,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.jobs.booklet_worker import _session, _segments
-from app.modules.library.models import Document, DocumentBlob, BookletChapter
+from app.jobs.instance_lock import one_job_at_a_time
+from app.modules.library.models import BookletChapter, BookletFillJob, Document, DocumentBlob
 from final_engine import booklet_agent, booklet_fill, booklet_prompts, booklet_render, booklet_spec
 
 
 def fill_book(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
-              max_chapters: int | None = None) -> dict:
+              max_chapters: int | None = None, on_beat=None) -> dict:
     """Fill one book's store. Returns what was written, refused and why it stopped."""
     with _session() as session:
         document = session.scalar(select(Document).where(Document.id == document_id))
@@ -96,9 +97,160 @@ def fill_book(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
 
     def beat(n: int) -> None:
         print(f"[fill] chapter {n} finished, moving on", flush=True)
+        if on_beat is not None:
+            on_beat(n)
 
     result = booklet_fill.run_fill(
         spans=spans, stored=stored, build=build, save=save, tier=tier,
         max_chapters=max_chapters, on_beat=beat,
     )
     return {**result, "blob_id": str(blob_id), "chapters_in_book": len(spans)}
+
+
+# A fill is claimed before its thread starts and touched between chapters, so a
+# `running` row whose heartbeat is older than this is a process that died, not a
+# chapter that is slow. Five minutes is longer than any single chapter call.
+STALE_AFTER_SECONDS = 900
+
+
+def start_fill(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
+               max_chapters: int | None = None) -> dict:
+    """Insert the fill row, start the thread, and return the row.
+
+    The row is written first and the thread second: a fill nobody can see is worse
+    than a fill that never started. A book that already has a live fill returns
+    that one, because paying twice for the same chapters is not a retry.
+    """
+    with _session() as session:
+        document = session.scalar(select(Document).where(Document.id == document_id))
+        if document is None:
+            return {"error": "document not found"}
+        live = session.scalar(
+            select(BookletFillJob).where(
+                BookletFillJob.document_id == document_id,
+                BookletFillJob.status.in_(("queued", "running")),
+            )
+        )
+        if live is not None:
+            return _job_dict(live, joined=True)
+        job = BookletFillJob(
+            document_id=document_id,
+            blob_id=document.blob_id,
+            tier=tier,
+            status="queued",
+            max_chapters=max_chapters,
+        )
+        session.add(job)
+        session.commit()
+        payload = _job_dict(job)
+        job_id = job.id
+
+    import threading
+
+    threading.Thread(
+        target=run_fill_job, args=(job_id,), name=f"booklet-fill-{job_id}", daemon=True
+    ).start()
+    return payload
+
+
+def run_fill_job(job_id: uuid.UUID) -> None:
+    """Claim the row, fill the book, and leave the run's record on it.
+
+    The advisory lock is the point of this function being here and not in the
+    route: a fill and an ingest on one 512MB instance is a 137 kill, and a killed
+    fill looks exactly like a model failure to whoever reads the logs next.
+    """
+    from datetime import datetime, timezone
+
+    def now():
+        return datetime.now(timezone.utc)
+
+    with _session() as session:
+        job = session.get(BookletFillJob, job_id)
+        if job is None or job.status != "queued":
+            return
+        job.status = "running"
+        job.started_at = now()
+        job.heartbeat_at = job.started_at
+        document_id = job.document_id
+        tier = job.tier
+        max_chapters = job.max_chapters
+        session.commit()
+
+    def touch(**fields) -> None:
+        with _session() as session:
+            row = session.get(BookletFillJob, job_id)
+            if row is None:
+                return
+            for key, value in fields.items():
+                setattr(row, key, value)
+            row.heartbeat_at = now()
+            session.commit()
+
+    try:
+        with one_job_at_a_time():
+            result = fill_book(
+                document_id,
+                tier=tier,
+                max_chapters=max_chapters,
+                on_beat=lambda n: touch(),
+            )
+    except Exception as exc:  # the loop already catches per chapter; this is the rest
+        print(f"[fill] job {job_id} raised: {type(exc).__name__}: {exc}", flush=True)
+        touch(status="failed", error=f"{type(exc).__name__}: {exc}"[:2000], finished_at=now())
+        return
+
+    if result.get("error"):
+        # the fill never started: a book nobody read, or no segments to walk
+        touch(status="failed", error=str(result["error"])[:2000], finished_at=now())
+        return
+
+    stopped = result.get("stopped")
+    touch(
+        status="done" if not stopped else "failed",
+        written=result.get("written") or [],
+        refused=result.get("refused") or [],
+        stopped=stopped,
+        finished_at=now(),
+    )
+    print(
+        f"[fill] job {job_id} finished: {len(result.get('written') or [])} written, "
+        f"{len(result.get('refused') or [])} refused, stopped={stopped}",
+        flush=True,
+    )
+
+
+def job_status(job_id: uuid.UUID) -> dict:
+    """The row as an operator reads it, with a dead run called dead."""
+    from datetime import datetime, timezone
+
+    with _session() as session:
+        job = session.get(BookletFillJob, job_id)
+        if job is None:
+            return {"error": "no such fill"}
+        payload = _job_dict(job)
+    if payload["status"] == "running" and payload.get("heartbeat_at"):
+        beat = datetime.fromisoformat(payload["heartbeat_at"])
+        age = (datetime.now(timezone.utc) - beat).total_seconds()
+        payload["heartbeat_age_seconds"] = round(age)
+        payload["stale"] = age > STALE_AFTER_SECONDS
+    return payload
+
+
+def _job_dict(job: BookletFillJob, *, joined: bool = False) -> dict:
+    return {
+        "job_id": str(job.id),
+        "document_id": str(job.document_id),
+        "blob_id": str(job.blob_id),
+        "tier": job.tier,
+        "status": job.status,
+        "max_chapters": job.max_chapters,
+        "written": job.written or [],
+        "refused": job.refused or [],
+        "stopped": job.stopped,
+        "error": job.error,
+        "heartbeat_at": job.heartbeat_at.isoformat() if job.heartbeat_at else None,
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+        "joined_running_fill": joined,
+    }
