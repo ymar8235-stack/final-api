@@ -947,6 +947,16 @@ def check_bounds(pdf_path: str) -> list[dict]:
     Measured from the finished page, not from the layout tree, because the tree
     belongs to one engine and the product renders with two. What a student sees
     is the page, so the page is what is measured.
+
+    Two exemptions, both deliberate, neither a bug to be "fixed":
+
+    - Page 1 is the cover and is full-bleed by design: its navy band reaches the
+      paper edge, so page 1 is the paper and every page after it is the margin
+      box. The page after the cover is measured, so the cover is not a hole in
+      the gate.
+    - The running footer prints inside the bottom margin, where it belongs. A
+      block that lies entirely in that band is the footer; a block that straddles
+      the boundary is content printed over the footer, which is a defect.
     """
     try:
         import pymupdf as fitz
