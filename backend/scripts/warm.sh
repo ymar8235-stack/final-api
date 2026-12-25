@@ -12,7 +12,7 @@
 set -uo pipefail
 
 BASE="${1:-https://final-api-otnu.onrender.com}"
-PATHS=(/health /app/ /v1/me/stats)
+PATHS=(/health / /main.dart.js /v1/me/stats)
 
 start=$(date +%s)
 for path in "${PATHS[@]}"; do
