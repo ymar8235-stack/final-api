@@ -66,8 +66,10 @@ def test_a_written_booklet_becomes_one_row_per_chapter_with_its_cost():
         render={"ok": True, "problems": []},
     )
     assert refused == []
-    assert [r["key"] for r in rows] == ["blob-1:1:standard:v1", "blob-1:2:standard:v1"]
-    assert rows[0]["cost"] == {"calls": 9, "neurons": 4200}
+    from final_engine import booklet_store as store
+    assert [store.store_key(r["blob_id"], r["chapter_n"], r["quality_tier"], r["prompt_version"])
+            for r in rows] == ["blob-1:1:standard:v1", "blob-1:2:standard:v1"]
+    assert (rows[0]["llm_calls"], rows[0]["neurons"]) == (9, 4200)
     assert rows[0]["admission"]["admitted"] is True
 
 
@@ -166,3 +168,27 @@ def test_a_build_that_raises_stops_the_fill_and_says_why():
     result = fill.run_fill(spans=spans, stored=[], build=build, save=lambda rows: None)
     assert [w["n"] for w in result["written"]] == [1]
     assert "every bucket is spent" in result["stopped"]
+
+
+def test_a_row_carries_only_columns_the_table_has():
+    """A row key the table does not have is an insert that fails at 3am.
+
+    The store's own model is the authority: every key `rows_for` produces has to
+    exist as a column, and the cost has to land in `llm_calls` and `neurons`
+    rather than in a dict the insert cannot use - a column of zeroes looks like a
+    measurement.
+    """
+    from app.modules.library.models import BookletChapter
+
+    columns = {c.name for c in BookletChapter.__table__.columns}
+    rows, _refused = fill.rows_for(
+        {"chapters": [_chapter(1)]}, blob_id="blob-1", prompt_version="v1", brief=BRIEF,
+        render={"ok": True, "problems": []},
+    )
+    row = rows[0]
+    unknown = set(row) - columns
+    assert unknown == set(), f"keys the table does not have: {sorted(unknown)}"
+    assert row["llm_calls"] == 9
+    assert row["neurons"] == 4200
+    assert row["chapter_n"] == 1
+    assert row["quality_tier"] == "standard"

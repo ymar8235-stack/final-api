@@ -97,7 +97,13 @@ def rows_for(
             refused.append({"n": chapter.get("n"), "verdict": {"reasons": [
                 {"code": "bad_key", "where": "key", "detail": str(exc)}]}})
             continue
-        row["cost"] = chapter.get("cost") or {}
+        cost = chapter.get("cost") or {}
+        # A row is columns and only columns: a key the table does not have is an
+        # insert that fails at three in the morning, and a cost kept in a dict the
+        # insert cannot use is a column of zeroes that looks like a measurement.
+        row = {k: v for k, v in row.items() if k not in ("key", "cost")}
+        row["llm_calls"] = int(cost.get("calls") or 0)
+        row["neurons"] = int(cost.get("neurons") or 0)
         rows.append(row)
     return rows, refused
 
@@ -224,7 +230,16 @@ def run_fill(
         if rows:
             save(rows)
             for row in rows:
-                written.append({"n": row["chapter_n"], "key": row["key"], "cost": row.get("cost")})
+                written.append(
+                    {
+                        "n": row["chapter_n"],
+                        "key": store.store_key(
+                            row["blob_id"], row["chapter_n"], row["quality_tier"],
+                            row["prompt_version"],
+                        ),
+                        "cost": {"calls": row["llm_calls"], "neurons": row["neurons"]},
+                    }
+                )
                 done.append(int(row["chapter_n"]))
         for refusal in refusals:
             refused.append(refusal)

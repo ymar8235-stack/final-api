@@ -289,14 +289,14 @@ def test_two_sentences_that_agree_are_not_a_contradiction():
 def test_a_page_citation_does_not_hide_a_contradiction():
     """The citation is stripped before comparing: «(ص ٨)» is not a difference."""
     one = {"sections": [{"title": "x", "page": 8, "explanation": [
-        "الارتباط طرديًا عندما يزيد المتغيران مع بعض (ص ٨)."]}]}
+        "يسمى الارتباط طرديًا عندما يزيد المتغيران مع بعض (ص ٨)."]}]}
     two = {"sections": [{"title": "x", "page": 8, "explanation": [
-        "الارتباط عكسيًا عندما يزيد المتغيران مع بعض (ص ١٢)."]}]}
+        "يسمى الارتباط عكسيًا عندما يزيد المتغيران مع بعض (ص ١٢)."]}]}
     assert admission.contradictions(one) == []
     assert len(admission.contradictions(two)) == 0
     both = {"sections": [{"title": "x", "page": 8, "explanation": [
-        "الارتباط طرديًا عندما يزيد المتغيران مع بعض (ص ٨).",
-        "الارتباط عكسيًا عندما يزيد المتغيران مع بعض (ص ١٢).",
+        "يسمى الارتباط طرديًا عندما يزيد المتغيران مع بعض (ص ٨).",
+        "يسمى الارتباط عكسيًا عندما يزيد المتغيران مع بعض (ص ١٢).",
     ]}]}
     assert len(admission.contradictions(both)) == 1
 
@@ -454,3 +454,40 @@ def test_a_verified_finding_is_what_refuses_the_chapter():
     assert [r["code"] for r in verdict["reasons"]] == ["contradicts_or_unsupported"]
     # and with no findings the same chapter is admitted
     assert admission.admit(chapter, brief=BRIEF, findings=[])["admitted"] is True
+
+
+def test_two_true_properties_of_a_coefficient_are_not_a_contradiction():
+    """A false refusal found on the real statistics chapter, not invented.
+
+    It says both «القيمة ١ هي أعلى قيمة للارتباط الطردي» and «... للارتباط العكسي»,
+    and both are true: 1 is the maximum for either sign. The pair folds, the
+    sentences become identical, and a gate that stops there costs the chapter for
+    nothing. What makes the real defect a defect is that it states a *label* -
+    «يسمى الارتباط طرديًا» - so the check only folds a sentence that names one.
+    """
+    chapter = _chapter(sections=[
+        _section("تعريف المحاسبة"),
+        {
+            "title": "معامل الارتباط",
+            "page": 5,
+            "explanation": [
+                "القيمة ١ هي أعلى قيمة للارتباط الطردي عندنا.",
+                "القيمة ١ هي أعلى قيمة للارتباط العكسي عندنا.",
+            ],
+        },
+    ])
+    assert admission.contradictions(chapter) == []
+
+
+def test_a_chapter_with_prose_and_no_plan_cannot_be_checked_and_is_refused():
+    """A completeness gate cannot pass a chapter it cannot check.
+
+    The plan is what the chapter promises; without it there is nothing to compare
+    the sections to, and in a store that is served for as long as the entry lives
+    "we cannot check it" is a refusal.
+    """
+    chapter = _chapter()
+    chapter["plan"] = {"thesis": "المحاسبة لغة القرار.", "topics": []}
+    verdict = admission.admit(chapter, brief=BRIEF)
+    assert verdict["admitted"] is False
+    assert [r["code"] for r in verdict["reasons"]] == ["plan_missing"]

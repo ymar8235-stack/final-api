@@ -89,6 +89,15 @@ OPPOSITE_PAIRS = (
 
 _CITATION = re.compile(r"\(\s*ص\s*[٠-٩0-9]+\s*\)")
 
+# A contradiction this check can see is a *label* stated one way and then the
+# other: «يسمى الارتباط طرديًا» and «يسمى الارتباط عكسيًا». The verb is what makes
+# it a label rather than a property, and without it the check refuses chapters that
+# are right - the real statistics chapter says both «القيمة ١ هي أعلى قيمة
+# للارتباط الطردي» and «... للارتباط العكسي», and both are true, because 1 is the
+# maximum for either sign. Folding those two would cost the chapter for nothing.
+_NAMING = ("يسمي", "تسمي", "يعتبر", "تعتبر", "يعرف", "تعرف", "يطلق", "تطلق",
+           "معناه", "معناها")
+
 
 def _sentences(chapter: dict) -> list[tuple[str, str]]:
     """(where, normalised sentence) for every sentence of prose in the chapter."""
@@ -137,6 +146,8 @@ def contradictions(chapter: dict, limit: int = 6) -> list[dict]:
     folded: dict[str, tuple[str, str]] = {}
     found: list[dict] = []
     for where, sentence in sentences:
+        if not any(word in sentence for word in _NAMING):
+            continue
         shape = sentence
         used = []
         for left, right in OPPOSITE_PAIRS:
@@ -236,6 +247,19 @@ def admit(
     topics = [t for t in (plan.get("topics") or []) if isinstance(t, dict)]
     section_titles = [_title(s.get("title")) for s in sections]
     reasons: list[dict] = []
+
+    if sections and not topics:
+        # Completeness cannot be checked without a plan, and a chapter with prose
+        # and no plan is a chapter whose objectives nobody wrote down. In a store
+        # that is served for as long as the entry lives, "we cannot check it" is a
+        # refusal, not a pass.
+        reasons.append(
+            {
+                "code": "plan_missing",
+                "where": "plan.topics",
+                "detail": "the chapter has sections and no plan topics to check them against",
+            }
+        )
 
     if not sections:
         reasons.append(

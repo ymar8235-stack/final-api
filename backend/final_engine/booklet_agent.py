@@ -270,6 +270,15 @@ def write_chapter(
         windows = [(page_start, page_end, text)]
     readings: list[dict] = []
     for ws, we, window_text in windows:
+        # A window read is a model call of up to three minutes, and a windowed
+        # chapter of a long book is several of them: a job can sit inside reading
+        # for six or seven minutes with a working process and a motionless row,
+        # and the stall rule cannot tell that from a wedge. Every stage that can
+        # take minutes needs a beat, and reading was the one nobody thought of
+        # because it happens before the work looks like work. The percentage does
+        # not move: this is a heartbeat, not progress.
+        if on_progress:
+            on_progress("reading", 10)
         readings.append(llm.complete_json(
             prompts.UNDERSTAND_PROMPT.format(
                 book_title=book_title,
