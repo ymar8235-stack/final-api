@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.library.models import BookletChapter
 from final_engine import booklet_render, booklet_store, booklet_spec
+from final_engine.booklet import arabic_digits
 
 # One render per stored chapter per process. The body is identical for every
 # reader, so the first reader pays and the rest do not. It is in-process and not
@@ -258,13 +259,18 @@ def _declare_what_the_pdf_is(doc, *, chapter_n: int, tier: str, title_ar: str,
         "creator": "Final booklet renderer",
         "producer": "Final",
     })
-    labels = [{"startpage": 0, "prefix": "", "style": "", "firstpagenum": 1}]
-    for index in range(1, doc.page_count):
-        labels.append({"startpage": index, "prefix": "", "style": "D", "firstpagenum": index + 1})
-    try:
-        doc.set_page_labels(labels)
-    except Exception:  # a writer that cannot hold labels must not lose the chapter
-        pass
+    # The label is the ink. PDF has no Arabic-Indic numbering style, so each page
+    # carries its folio as a literal prefix - the same digits `number_pages` stamps
+    # in the corner. Decimal labels beside Arabic-Indic ink made the app print the
+    # page number twice, in two scripts, and the pair only looked distinct while
+    # the scripts differed.
+    # No page labels. A label has to say what the page prints, and the page prints
+    # Arabic-Indic folios: a decimal label put the same number twice in two scripts
+    # in the app's bar. PDF has no Arabic-Indic numbering style, so the only honest
+    # label is a UTF-16BE text string - and the readers we can test return it
+    # undecoded («<FEFF0662>»), which is worse than no label at all. The ink is
+    # stamped by `number_pages`; the Info dictionary below carries the identity.
+    # **The folio script is a property of the document, not of the reader.**
     # the custom keys, in the Info dictionary, as PDF strings
     try:
         # the trailer, not the catalog: set_metadata() has already put an Info

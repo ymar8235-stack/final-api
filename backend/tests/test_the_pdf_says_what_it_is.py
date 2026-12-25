@@ -73,12 +73,16 @@ def test_the_custom_keys_carry_the_chapter_identity(monkeypatch):
     assert "arabic-indic" in doc.xref_get_key(number, "FinalFolio")[1]
 
 
-def test_the_page_labels_are_the_numbers_the_pages_carry(monkeypatch):
-    """The cover prints no folio and declares none; page 2 declares 2, and so on."""
+def test_the_file_declares_no_labels_because_the_ink_is_the_folio(monkeypatch):
+    """A decimal label beside Arabic-Indic ink is the same number twice in two scripts.
+
+    PDF has no Arabic-Indic numbering style, so a label could only be a UTF-16BE
+    text string, and the readers available return that undecoded. The folio is the
+    ink `number_pages` stamps; the identity travels in the Info dictionary.
+    """
     data = _compose(monkeypatch, pages=3)
     doc = pymupdf.open("pdf", data)
 
     labels = [doc[i].get_label() for i in range(doc.page_count)]
 
-    assert labels[0] == ""
-    assert labels[1:] == [str(i) for i in range(2, doc.page_count + 1)]
+    assert labels == [""] * doc.page_count
