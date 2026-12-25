@@ -88,3 +88,48 @@ def test_todays_chapter_converts_into_blocks_that_validate():
     doc = B.document(title_ar="كتاب", eyebrow="x", subtitle="y",
                      parts=[B.part("جزء", [blocks])])
     assert B.validate(doc) == []
+
+
+# ---------------------------------------------------------------------------
+# a section has a page, because the gate refuses one that does not
+#
+# The block writer emitted sections with `page: None` - the key existed and
+# carried nothing - and every block chapter was refused at admission with
+# «الصفحة مش رقم» while rendering perfectly. The page is in the data: the topic
+# covers a span of the chapter, and the chapter knows where it starts.
+
+
+def test_a_topic_without_a_page_falls_back_to_the_chapters_first_page():
+    chapter = {
+        "n": 1, "title_ar": "الاحتمال", "page_start": 52, "page_end": 87,
+        "topics": [{"n": 1, "title": "الاحتمال", "blocks": [
+            {"type": "para", "paragraphs": [
+                "الاحتمال بيقيس فرصة حدوث حدث، وقيمته بين الصفر والواحد في التجربة."]}]}],
+    }
+    prose = B.to_prose_chapter(chapter)
+    assert prose["sections"][0]["page"] == 52
+
+
+def test_a_topic_that_knows_its_page_keeps_it():
+    chapter = {
+        "n": 1, "title_ar": "الاحتمال", "page_start": 52, "page_end": 87,
+        "topics": [{"n": 1, "title": "التوزيع", "page": 60, "blocks": [
+            {"type": "para", "paragraphs": [
+                "التوزيع بيوصف احتمال كل قيمة للمتغير العشوائي في التجربة العشوائية."]}]}],
+    }
+    assert B.to_prose_chapter(chapter)["sections"][0]["page"] == 60
+
+
+def test_no_section_ever_carries_a_page_that_is_not_a_number():
+    chapter = {
+        "n": 1, "title_ar": "الاحتمال", "page_start": 52, "page_end": 87,
+        "topics": [
+            {"n": 1, "title": "أ", "blocks": [{"type": "para", "paragraphs": [
+                "الاحتمال بيقيس فرصة حدوث حدث، وقيمته بين الصفر والواحد في التجربة."]}]},
+            {"n": 2, "title": "ب", "page": None, "blocks": [{"type": "list", "items": [
+                "الاحتمال بيقيس فرصة حدوث حدث في تجربة عشوائية منظمة."]}]},
+        ],
+    }
+    pages = [s["page"] for s in B.to_prose_chapter(chapter)["sections"]]
+    assert pages == [52, 52]
+    assert all(isinstance(p, int) for p in pages)

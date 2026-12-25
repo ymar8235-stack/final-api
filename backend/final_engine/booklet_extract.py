@@ -849,6 +849,12 @@ def topics_from_segments(
         topic = B.topic(len(topics) + 1, title, blocks)
         if node.get("number"):
             topic["book_number"] = node["number"]
+        if node.get("pages"):
+            # the outline knows which pages this topic covers, and the section
+            # built from it needs the first of them: a section with no page is
+            # refused at admission however well it renders
+            topic["page"] = min(node["pages"])
+            topic["page_end"] = max(node["pages"])
         topics.append(topic)
     return topics, calls
 
@@ -911,7 +917,12 @@ def chapter_blocks(
             reuse_book_prose=reuse_book_prose,
         )
         calls += cost
-        topics.append(B.topic(n, topic_title, blocks))
+        topic = B.topic(n, topic_title, blocks)
+        # the page the topic starts on, so the section built from it has one to
+        # print and the gate has one to check
+        topic["page"] = min(chunk)
+        topic["page_end"] = max(chunk)
+        topics.append(topic)
     return topics, calls
 
 

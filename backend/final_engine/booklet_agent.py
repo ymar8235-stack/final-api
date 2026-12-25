@@ -1741,12 +1741,12 @@ def _chapter_extraction_first(
 ) -> tuple[dict | None, dict]:
     """One chapter built mostly from the book, and the report that says so.
 
-    The prose verifier reads `sections`, which a block chapter does not have, so
-    running it here would report a clean chapter it never read. The report says
-    `verified: False` instead, and the guard this path does have is named: the
-    vocabulary lint inside `write_chapter_blocks` refuses a paragraph carrying a
-    word the book does not contain, and a question citing a page outside the
-    chapter is dropped before it is printed.
+    The prose verifier reads `sections`, and the mapping below gives the block
+    chapter exactly that shape, so the gate runs here - the same one the prose
+    writer's chapters go through, on the same pages. It used to be skipped with
+    `verified: False`, which said "nobody read this" about a chapter the gate
+    could read, and a store that reads the field treated a checked chapter as
+    unchecked. The report carries what the gate actually found.
     """
     calls: list[dict] = []
     built = write_chapter_blocks(
@@ -1791,14 +1791,24 @@ def _chapter_extraction_first(
         for topic in chapter.get("topics") or []
         for b in topic.get("blocks") or []
     )
+    # Now that the chapter is in prose shape, the gate can read it. The book's own
+    # last page is the bound, not the chapter's: a cross-reference to a later page
+    # is a correct sentence, and the verifier already tells a cross-reference from
+    # a citation that closes a claim.
+    gate = _verify(
+        chapter,
+        pages_map=pages_text,
+        source_pages=max(pages_text) if pages_text else int(span["page_end"]),
+        brief=brief,
+    )
     report = {
-        "ok": printed > 0,
+        "ok": printed > 0 and not gate.get("blocking"),
         "chapter": span["n"],
         "writer": "extraction_first",
-        "verified": False,
-        "failures": [],
-        "blocking": [],
-        "warnings": [],
+        "verified": True,
+        "failures": gate.get("failures") or [],
+        "blocking": gate.get("blocking") or [],
+        "warnings": gate.get("warnings") or [],
         "drops": built["drops"],
         "calls": built["call_count"],
         "topics": built["topics"],

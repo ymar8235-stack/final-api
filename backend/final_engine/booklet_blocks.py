@@ -306,6 +306,13 @@ def to_prose_chapter(chapter: dict) -> dict:
                 }
         if not explanation and not table:
             continue
+        # A section's page is the page its material came from, and the gate refuses
+        # a section whose page is not a number. `None` was reaching it: the key
+        # existed and carried nothing, so a chapter that rendered perfectly was
+        # refused at admission for a page the writer never filled. The fallbacks
+        # are the topic's own first page, then the chapter's opening page - both
+        # real pages of this chapter, and never a number nobody can check.
+        page = page or topic.get("page") or chapter.get("page_start")
         sections.append(
             {
                 "title": topic.get("title") or "",
