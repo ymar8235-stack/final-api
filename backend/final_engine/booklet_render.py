@@ -297,6 +297,39 @@ def _cover_has_lead(ch: dict) -> bool:
     return bool((ch.get("intro") or "").strip())
 
 
+def _one_of_each_point(points: list[dict]) -> list[dict]:
+    """The same point stated twice, once.
+
+    Two points collapse when one is the other said again: either their normalised
+    forms share their first sixty characters, or one is a prefix of the other -
+    which is the common shape, because a writer that says a thing twice usually
+    says it more completely the second time and the shorter one is the fragment.
+    The longer text is kept, and the survivor stays where it first appeared so the
+    chapter still reads in the order it was written.
+
+    The key is `arabic.normalize`, the same one `build_questions` uses, so the two
+    agree about what "the same point" is.
+    """
+    from . import arabic
+
+    kept: list[tuple[str, dict]] = []
+    for point in points:
+        text = str(point.get("text") or "").strip()
+        if not text:
+            continue
+        norm = arabic.normalize(text)
+        for i, (other_norm, other) in enumerate(kept):
+            same = norm[:60] == other_norm[:60] or norm.startswith(other_norm) or other_norm.startswith(norm)
+            if not same:
+                continue
+            if len(text) > len(str(other.get("text") or "")):
+                kept[i] = (norm, point)
+            break
+        else:
+            kept.append((norm, point))
+    return [point for _, point in kept]
+
+
 def _range_of(ch: dict) -> tuple:
     """The chapter's own pages, from its sections when it has them.
 
@@ -340,8 +373,63 @@ def plain(text) -> str:
     return " ".join(s for s in sentences if not _MARKUP.search(s)).strip()
 
 
-def _esc(text: str) -> str:
+_AR_LETTER = re.compile(r"[\u0621-\u064A\u0660-\u0669]")
+_LATIN_TOKEN = re.compile(r"[A-Za-z0-9]")
+
+
+def _isolate_latin(escaped: str) -> str:
+    """Wrap every Latin run in `<bdi dir="ltr">`, wherever it arrived from.
+
+    A model name, an English term or a formula inside an Arabic paragraph is
+    placed by the renderer's own bidi unless it is told otherwise, and the runs it
+    gets wrong are the ones nobody predicted. So the rule is about what the text
+    is and not about which field it came from: a whitespace-separated token with no
+    Arabic letter and at least one Latin letter or digit is Latin, and a run of
+    those tokens is one isolate. A field nobody thought of takes care of itself.
+    """
+    parts = re.split(r"(\s+)", escaped)
+    out: list[str] = []
+    run: list[str] = []
+
+    def flush() -> None:
+        if not run:
+            return
+        joined = "".join(run)
+        # the sentence's own space and full stop belong to the Arabic sentence, not
+        # to the Latin run inside it
+        tail = ""
+        while joined and (joined[-1].isspace() or joined[-1] in ".,;:!?"):
+            tail = joined[-1] + tail
+            joined = joined[:-1]
+        out.append(f'<bdi dir="ltr">{joined}</bdi>{tail}' if joined else f"{tail}")
+        run.clear()
+
+    for part in parts:
+        if not part:
+            continue
+        if part.isspace():
+            # a run keeps its spaces: "Pearson correlation" is one isolate, not two
+            if run:
+                run.append(part)
+            else:
+                out.append(part)
+            continue
+        if not _AR_LETTER.search(part) and _LATIN_TOKEN.search(part):
+            run.append(part)
+        else:
+            flush()
+            out.append(part)
+    flush()
+    return "".join(out)
+
+
+def _esc_text(text: str) -> str:
+    """Escape only: for the places a `<bdi>` tag would be text, like `<title>`."""
     return html_mod.escape(arabic_digits(plain(text)))
+
+
+def _esc(text: str) -> str:
+    return _isolate_latin(_esc_text(text))
 
 
 def _cover(model) -> str:
@@ -630,7 +718,9 @@ def _chapter(ch) -> str:
 
     if ch.get("points"):
         items = []
-        points = [p for p in ch["points"] if is_arabic_line(p.get("text"))]
+        points = _one_of_each_point(
+            [p for p in ch["points"] if is_arabic_line(p.get("text"))]
+        )
         if not points:
             # every point was English or unreadable: a heading over nothing is a
             # block that failed to fill, which is worse than no block
@@ -795,7 +885,7 @@ def _document(model, body: str, *, gap: float = 0.0, qa_scale: float = 1.0,
     return f"""<!doctype html>
 <html dir="rtl" lang="ar"><head><meta charset="utf-8">
 <style>.block,.section,.pane{{padding-top:{gap}mm}}</style>
-<title>{_esc(model['title_ar'])}</title>
+<title>{_esc_text(model['title_ar'])}</title>
 <style>{css}</style></head>
 <body>{body}</body></html>"""
 

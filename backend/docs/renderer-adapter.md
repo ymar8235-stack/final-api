@@ -10,7 +10,7 @@ State as of `4fb15a5`. `final_engine/booklet_render.py` is
 `819e4ba5f87d59df73e672a8b757dfe92f73f26f2fa66e9ebd15acb024b2a84a` at that commit;
 line numbers are from that file.
 
-## 1. Key-point dedupe — open
+## 1. Key-point dedupe — closed (paint-time, `ceea510`+1)
 
 `_chapter()` prints `ch["points"]` as they arrive (`booklet_render.py:631`), with
 one guard: a point whose text is not Arabic is dropped (`is_arabic_line`, line
@@ -23,9 +23,11 @@ set and drop repeats. Points do not, so a writer that restates a topic in two
 sections prints it twice, and the student reads the same sentence twice in one
 chapter.
 
-**Fix:** one pass over `points` keyed on `arabic.normalize(text)[:60]`, the same
-key `build_questions` already uses, so the two agree about what "the same point"
-means.
+**Fixed** in `_one_of_each_point()`: two points collapse when their normalised
+forms share their first sixty characters or when one is a prefix of the other, and
+the longer text is kept because the shorter one is the fragment. The survivor
+keeps its first position. Same `arabic.normalize` key as `build_questions`, so the
+two agree about what "the same point" is.
 
 ## 2. A questions heading never leaves its questions — closed
 
@@ -37,7 +39,7 @@ page with its cards overleaf is the defect this pair prevents.
 It is worth keeping the pair together as a rule: the heading is only safe because
 the CSS and the markup agree, and either one alone would let it drift.
 
-## 3. LTR isolates for Latin runs — open
+## 3. LTR isolates for Latin runs — closed (paint-time)
 
 There is no `dir="ltr"`, no `<bdi>`, no `unicode-bidi: isolate` anywhere in
 `booklet_render.py`. Latin text inside an Arabic paragraph — a model name, an
@@ -48,10 +50,13 @@ renderer's own bidi algorithm with no help.
 characters (U+200E/F, U+202A–E, U+061C, U+2066–9, U+FEFF) from incoming text, which
 is right for the text layer and leaves the renderer with no isolates to work with.
 
-**Fix:** a `_ltr(text)` helper in the renderer that wraps a Latin run in
-`<bdi dir="ltr">`, applied at the three places Latin is expected: English chapter
-titles, English terms in the definitions table, and any run the tokenizer finds
-with no Arabic letter in it.
+**Fixed** in `_esc()`, which is the one funnel every piece of prose goes through:
+`_isolate_latin()` treats a whitespace-separated token with no Arabic letter and at
+least one Latin letter or digit as Latin, joins consecutive ones into a single
+`<bdi dir="ltr">` run, and leaves the sentence's own space and full stop outside
+it. Because the rule is about what the text is, a field nobody thought of is
+covered without being listed. `<title>` uses `_esc_text()` instead, where a tag
+would be text.
 
 ## 4. One normaliser for the block path — open
 
@@ -76,6 +81,11 @@ honest zero — gemini reports no neurons — and is not the same thing as the
 `calls: 0` that every chapter reported before the recorder was started.
 
 ## What this list is for
+
+**All three of items 1, 3 and 4 are paint-time, not write-time.** They change what
+is rendered from a stored chapter, not what the chapter row holds, so a chapter
+written before them is corrected by rendering it again - no re-fill and no extra
+model calls. Item 4 (the normaliser) is the only one still open.
 
 Items 1, 3 and 4 are the three ways a chapter can be right in the engine and wrong
 on the page. They are cheap to fix and they are invisible until somebody reads the
