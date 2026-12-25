@@ -41,7 +41,7 @@ def signup(db: Session, payload: SignupRequest) -> tuple[User, TokenPair]:
     email = payload.email.lower().strip()
     exists = db.scalar(select(User.id).where(func.lower(User.email) == email))
     if exists:
-        raise Conflict("an account with this email already exists")
+        raise Conflict("فيه حساب بالإيميل ده بالفعل. جرّب تسجيل الدخول بدل ما تعمل حساب جديد.")
 
     user = User(
         email=email,
@@ -62,9 +62,9 @@ def login(db: Session, payload: LoginRequest) -> tuple[User, TokenPair]:
     user = db.scalar(select(User).where(func.lower(User.email) == email))
     # Same error for unknown email and wrong password: do not leak which.
     if user is None or not verify_password(payload.password, user.password_hash):
-        raise Unauthorized("email or password is incorrect")
+        raise Unauthorized("الإيميل أو كلمة المرور مش مظبوطين.")
     if not user.is_active:
-        raise Unauthorized("this account is disabled")
+        raise Unauthorized("الحساب ده متوقف. كلّم الدعم.")
     tokens = _issue_tokens(db, user)
     db.commit()
     return user, tokens
@@ -75,10 +75,10 @@ def refresh(db: Session, raw_token: str) -> TokenPair:
     row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == token_hash))
     now = datetime.now(timezone.utc)
     if row is None or row.revoked_at is not None or row.expires_at <= now:
-        raise Unauthorized("refresh token is not valid")
+        raise Unauthorized("الجلسة خلصت. سجّل الدخول تاني.")
     user = db.get(User, row.user_id)
     if user is None or not user.is_active:
-        raise Unauthorized("refresh token is not valid")
+        raise Unauthorized("الجلسة خلصت. سجّل الدخول تاني.")
     # Rotate: the old token dies with this call.
     row.revoked_at = now
     tokens = _issue_tokens(db, user)

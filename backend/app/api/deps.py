@@ -22,18 +22,18 @@ def current_claims(authorization: str | None = Header(default=None)) -> dict[str
     whether the token was issued by modules/identity or by Supabase Auth.
     """
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise Unauthorized("missing bearer token")
+        raise Unauthorized("محتاج تسجّل الدخول الأول.")
     token = authorization.split(" ", 1)[1].strip()
     try:
         payload = decode_token(token)
     except Exception as exc:  # noqa: BLE001 - every decode failure is the same 401
-        raise Unauthorized("token is not valid") from exc
+        raise Unauthorized("الجلسة مش صالحة. سجّل الدخول تاني.") from exc
     if payload.get("typ") != "access":
-        raise Unauthorized("token is not an access token")
+        raise Unauthorized("الجلسة مش صالحة. سجّل الدخول تاني.")
     try:
         sub = str(uuid.UUID(payload["sub"]))
     except (KeyError, ValueError) as exc:
-        raise Unauthorized("token is not valid") from exc
+        raise Unauthorized("الجلسة مش صالحة. سجّل الدخول تاني.") from exc
     return {"sub": sub, "role": "authenticated", "aud": "authenticated"}
 
 
@@ -52,5 +52,5 @@ def current_user(claims: dict[str, Any] = Depends(current_claims), db: Session =
     """
     user = db.get(User, uuid.UUID(claims["sub"]))
     if user is None or not user.is_active:
-        raise Unauthorized("token is not valid")
+        raise Unauthorized("الجلسة مش صالحة. سجّل الدخول تاني.")
     return user
