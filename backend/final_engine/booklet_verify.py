@@ -71,6 +71,16 @@ _CROSS_REFERENCE = (
     "في الفصل اللي بعده", "في الفصل التالي", "اتكلمنا عنه", "سبق أن درست",
     "هتلاقي تفاصيل", "شوف",
 )
+# Whole words, not substrings. «شوف» inside «عشان تشوف العلاقة» made a
+# claim-closing citation look like a cross-reference, and the citation check
+# skipped it - a sentence that cites a page it never read passed because the
+# sentence before it said "so you can see".
+_ARABIC_LETTER = r"\u0621-\u064A"
+_CROSS_REFERENCE_RE = re.compile(
+    r"(?<![" + _ARABIC_LETTER + r"])("
+    + "|".join(re.escape(marker) for marker in _CROSS_REFERENCE)
+    + r")(?![" + _ARABIC_LETTER + r"])"
+)
 # What may sit between a citation and the end of its claim: closing brackets,
 # quotes and commas, then the sentence ends.
 _TAIL_NOISE = " \t\n\u00a0)]}\u00bb\"\u060c,"
@@ -168,7 +178,7 @@ def verify_chapter(
             if first_page <= page <= last_page:
                 continue
             before = text[max(0, match.start() - 40):match.start()]
-            if any(marker in before for marker in _CROSS_REFERENCE):
+            if _CROSS_REFERENCE_RE.search(before):
                 # «زي ما شرحنا في ص ٣٢»: a cross-reference, and it is correct
                 continue
             if _closes_claim(text[match.end():]):

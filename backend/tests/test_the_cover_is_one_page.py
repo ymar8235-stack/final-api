@@ -81,8 +81,10 @@ def test_compose_renders_the_cover_and_not_the_chapter(tmp_path, monkeypatch):
     monkeypatch.setattr(booklet_render, "engine", lambda: "weasyprint")
 
     chapter = _chapter()
-    # a marker that can only appear if the chapter's own pages were rendered
-    chapter["sections"][0]["explanation"] = ["MARKER-OF-THE-CHAPTER-BODY"]
+    # a marker that can only appear if the chapter's own pages were rendered.
+    # Arabic, because normalise_chapter() drops a paragraph with no Arabic in it -
+    # which is the right rule and would have made a Latin marker vanish silently.
+    chapter["sections"][0]["explanation"] = ["علامة-جسم-الفصل"]
 
     from app.modules.library import booklet_books
 
@@ -103,8 +105,8 @@ def test_compose_renders_the_cover_and_not_the_chapter(tmp_path, monkeypatch):
     # is rendered once and it is the last render. What matters is what is in it.
     cover_html_text = seen[-1]
     assert "أحمد عمار" in cover_html_text
-    assert "MARKER-OF-THE-CHAPTER-BODY" not in cover_html_text
-    assert any("MARKER-OF-THE-CHAPTER-BODY" in h for h in seen[:-1]), (
+    assert "علامة-جسم-الفصل" not in cover_html_text
+    assert any("علامة-جسم-الفصل" in h for h in seen[:-1]), (
         "the shared body must still be the thing that carries the chapter"
     )
     # exactly one cover render: only the last render names the reader

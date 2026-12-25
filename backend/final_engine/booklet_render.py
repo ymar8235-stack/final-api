@@ -697,7 +697,97 @@ def _section(section) -> str:
   </div>"""
 
 
+def normalise_chapter(ch: dict) -> dict:
+    """One shape for a chapter, before anything reads it.
+
+    The renderer used to guard field by field - `is_arabic_line` on `explain`, on
+    `points`, on `definitions` - and per-field guards are why the field nobody
+    thought of is the one that prints wrong. This is the single place a chapter
+    becomes something the renderer can trust:
+
+    - every key the renderer reads exists, with the empty value of its type;
+    - every page number is an int of at least 1, because `arabic_digits("")` is an
+      empty badge and a page badge that says nothing is worse than no badge;
+    - `page_start` is never after `page_end`;
+    - a block with no Arabic in it is dropped, because a heading over nothing is a
+      block that failed to fill.
+
+    It returns a new dict and never edits the one it was given: the chapter is the
+    store's row, and a renderer that mutates what it is served is a renderer that
+    changes the record.
+    """
+    def page(value, default=1) -> int:
+        text = str(value if value is not None else "").strip()
+        # a page that arrived as «٥٤» is still page 54: the digits are Arabic-Indic,
+        # and int() on them raises rather than converting
+        text = "".join(
+            str(ord(c) - 0x0660) if "\u0660" <= c <= "\u0669" else c for c in text
+        )
+        try:
+            number = int(text)
+        except (TypeError, ValueError):
+            return default
+        return max(1, number)
+
+    def arabic_or_empty(value) -> str:
+        text = str(value or "").strip()
+        return text if is_arabic_line(text) else ""
+
+    out = dict(ch)
+    # the chapter's own first page, computed before the blocks so a block that
+    # arrived without a page is placed inside the chapter rather than on page 1
+    _sections_pages = [
+        page(s.get("page"), 0) for s in (ch.get("sections") or []) if isinstance(s, dict)
+    ]
+    _sections_pages = [p for p in _sections_pages if p]
+    first = page(ch.get("page_start") or (min(_sections_pages) if _sections_pages else 1))
+    out["n"] = page(ch.get("n"))
+    out["title_ar"] = str(ch.get("title_ar") or "").strip()
+    out["title_en"] = str(ch.get("title_en") or "").strip()
+    out["intro"] = arabic_or_empty(ch.get("intro"))
+
+    sections = []
+    for section in ch.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        paragraphs = [p for p in (section.get("explanation") or []) if is_arabic_line(str(p or ""))]
+        title = str(section.get("title") or "").strip()
+        if not paragraphs and not is_arabic_line(title):
+            continue
+        clean = dict(section)
+        clean["title"] = title
+        clean["page"] = page(section.get("page"))
+        clean["explanation"] = paragraphs
+        if isinstance(clean.get("example"), dict):
+            clean["example"] = {**clean["example"], "page": page(clean["example"].get("page"), clean["page"])}
+        sections.append(clean)
+    out["sections"] = sections
+
+    out["points"] = [
+        {**p, "page": page(p.get("page"), first)}
+        for p in (ch.get("points") or [])
+        if isinstance(p, dict) and is_arabic_line(str(p.get("text") or ""))
+    ]
+    out["definitions"] = [
+        {**d, "page": page(d.get("page"), first)}
+        for d in (ch.get("definitions") or [])
+        if isinstance(d, dict) and is_arabic_line(f"{d.get('term') or ''} {d.get('text') or ''}")
+    ]
+    out["questions"] = [
+        {**q, "page": page(q.get("page"), first)}
+        for q in (ch.get("questions") or [])
+        if isinstance(q, dict) and is_arabic_line(str(q.get("q") or ""))
+    ]
+
+    start = first
+    end = page(ch.get("page_end") or max([s["page"] for s in sections] or [start]))
+    out["page_start"] = start
+    out["page_end"] = max(start, end)
+    return out
+
+
 def _chapter(ch) -> str:
+    ch = normalise_chapter(ch)
     en_ch = f'<div class="en">{_esc(ch["title_en"])}</div>' if ch.get("title_en") else ""
     parts = [f"""
 <section class="chapter">

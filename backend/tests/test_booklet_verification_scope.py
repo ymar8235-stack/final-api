@@ -432,3 +432,21 @@ def test_a_citation_inside_the_chapter_is_still_silent():
     assert _citation_failures(_cited(
         "العرض كمية معروضة في السوق والبايع بيحددها بالسعر (ص ٤)."
     )) == []
+
+
+def test_a_word_that_merely_contains_a_marker_is_not_a_cross_reference():
+    """«عشان تشوف العلاقة» contains «شوف», and that is not a cross-reference.
+
+    Substring matching made a claim-closing citation look like a pointer
+    elsewhere, and the check skipped it: a sentence citing a page the chapter
+    never read passed because the sentence before it said "so you can see".
+    """
+    report = _cited(
+        "العرض كمية معروضة في السوق والبايع بيحددها بالسعر عشان تشوف العلاقة (ص ٩٠)."
+    )
+    assert [f["code"] for f in report["blocking"]] == ["page_range"]
+
+
+def test_a_marker_as_a_whole_word_still_passes():
+    report = _cited("زي ما شرحنا في ص ٩٠، العرض كمية معروضة في السوق والبايع بيحددها بالسعر.")
+    assert [f["code"] for f in report["failures"] if f["code"] in ("page_range", "citation")] == []

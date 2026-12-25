@@ -491,3 +491,52 @@ def test_a_chapter_with_prose_and_no_plan_cannot_be_checked_and_is_refused():
     verdict = admission.admit(chapter, brief=BRIEF)
     assert verdict["admitted"] is False
     assert [r["code"] for r in verdict["reasons"]] == ["plan_missing"]
+
+
+# ---------------------------------------------------------------------------
+# the two fields nothing checked
+#
+# A definition or a point prints in the student's booklet beside everything that
+# was checked, so an English one with a page that does not hold reads exactly like
+# a real one. The 24 Dec chapter of the statistics book carried five English
+# definitions and five English points, none of whose sentences exists anywhere in
+# the 148-page book.
+
+
+def test_an_english_definition_is_not_storable():
+    chapter = _chapter(definitions=[
+        {"term": "Correlation", "text": "The degree of association between two variables.", "page": 4},
+    ])
+    verdict = admission.admit(chapter, brief=BRIEF, render={"ok": True, "problems": []})
+    assert verdict["admitted"] is False
+    assert [r["code"] for r in verdict["reasons"]] == ["definition_not_arabic"]
+    assert verdict["checks"]["definitions"] == 1
+
+
+def test_an_english_point_is_not_storable():
+    chapter = _chapter(points=[
+        {"text": "Scatter plots are used to visualize the relationship between two variables.", "page": 4},
+    ])
+    verdict = admission.admit(chapter, brief=BRIEF, render={"ok": True, "problems": []})
+    assert verdict["admitted"] is False
+    assert [r["code"] for r in verdict["reasons"]] == ["point_not_arabic"]
+
+
+def test_a_definition_citing_a_page_outside_the_chapter_is_not_storable():
+    chapter = _chapter(definitions=[
+        {"term": "المحاسبة", "text": "عملية تنظيم المعلومات المالية.", "page": 90},
+    ])
+    verdict = admission.admit(chapter, brief=BRIEF, render={"ok": True, "problems": []})
+    assert verdict["admitted"] is False
+    assert [r["code"] for r in verdict["reasons"]] == ["definition_page_outside"]
+
+
+def test_an_english_term_with_an_arabic_definition_is_storable():
+    """The book's own glossary prints «Correlation» and «Regression». A term is a
+    heading, and a heading in English is allowed; the definition is not."""
+    chapter = _chapter(definitions=[
+        {"term": "Correlation", "text": "درجة الارتباط بين متغيرين، بمعامل بين سالب واحد وواحد.", "page": 5},
+        {"term": "Regression", "text": "أسلوب إحصائي لتقدير قيمة متغير بمعلومية متغير تاني.", "page": 6},
+    ])
+    verdict = admission.admit(chapter, brief=BRIEF, render={"ok": True, "problems": []})
+    assert verdict["admitted"] is True, verdict["reasons"]

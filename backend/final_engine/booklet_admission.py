@@ -207,6 +207,35 @@ def _taught(topic_title: str, section_titles: list[str]) -> bool:
     return any(want in title or title in want for title in section_titles if title)
 
 
+_ARABIC_WORD = re.compile(r"[\u0621-\u064A]+")
+_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+
+
+def _arabic_body(text: str) -> bool:
+    """Whether a line belongs in an Arabic booklet.
+
+    The student's rule is Arabic only, with English on a term and nowhere else. A
+    definition or a point that is mostly Latin words is a sentence the writer
+    took from somewhere the book never said, and a student reading four of them
+    stops reading the booklet.
+    """
+    body = str(text or "")
+    return len(_ARABIC_WORD.findall(body)) >= len(_LATIN_WORD.findall(body))
+
+
+def _page_inside(page, start, end) -> bool | None:
+    """Whether a cited page is this chapter's, or None when the chapter has no span."""
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(start, int) or not isinstance(end, int):
+        return None
+    # one page of slack each way, the same window the verifier reads: a writer
+    # citing the page before the span is still citing a page it read
+    return start - 1 <= page <= end + 1
+
+
 def _section_sentences(section: dict) -> int:
     paragraphs = section.get("explanation") or []
     if isinstance(paragraphs, str):
@@ -310,6 +339,43 @@ def admit(
             }
         )
 
+    # Definitions and points are the two fields nothing checked. They are printed
+    # in the student's booklet beside everything that was checked, so a definition
+    # in English with a page that does not hold reads exactly like a definition
+    # that does - and the store is for as long as the entry lives.
+    #
+    # The page rule allows the same one-page window the verifier reads. The
+    # language rule allows an English term: the book's own glossary prints
+    # «Correlation» and «Regression», and a term is a heading, which the student's
+    # rule allows in English. What it does not allow is the definition itself.
+    start, end = chapter.get("page_start"), chapter.get("page_end")
+    for field, code in (("definitions", "definition"), ("points", "point")):
+        for index, item in enumerate([i for i in (chapter.get(field) or []) if isinstance(i, dict)]):
+            body = str(item.get("text") or "").strip()
+            if body and not _arabic_body(body):
+                reasons.append(
+                    {
+                        "code": f"{code}_not_arabic",
+                        "where": f"{field}[{index}].text",
+                        "detail": (
+                            f"«{body[:60]}» is not Arabic: a {code} is written from "
+                            "the book's own words, and the book is Arabic"
+                        ),
+                    }
+                )
+            inside = _page_inside(item.get("page"), start, end)
+            if inside is False:
+                reasons.append(
+                    {
+                        "code": f"{code}_page_outside",
+                        "where": f"{field}[{index}].page",
+                        "detail": (
+                            f"{code} cites page {item.get('page')}, outside the "
+                            f"chapter {start}-{end}"
+                        ),
+                    }
+                )
+
     for index, question in enumerate(questions):
         answer = str(question.get("a") or "").strip()
         page = question.get("page")
@@ -390,6 +456,10 @@ def admit(
             "sections": len(sections),
             "questions": len(questions),
             "questions_required": need,
+            # the two fields that had no count of their own: a chapter with no
+            # definitions reads the same as one whose definitions were refused
+            "definitions": len([d for d in (chapter.get("definitions") or []) if isinstance(d, dict)]),
+            "points": len([p for p in (chapter.get("points") or []) if isinstance(p, dict)]),
             "fragment_sections": sum(
                 1
                 for index in range(len(sections))
