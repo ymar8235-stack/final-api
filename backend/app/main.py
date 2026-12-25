@@ -24,7 +24,19 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"] if settings.env == "local" else [],
+        # Open to every origin, and it has to be: the app runs as a web build too,
+        # and an empty origin list means the browser refuses the first request no
+        # matter how correct the server is. curl never saw it, because curl is not
+        # a browser.
+        #
+        # `*` is safe here only because this API authenticates with a bearer token
+        # in a header and not with a cookie: a hostile origin can send the request
+        # and gets a 401 for its trouble. **If this ever moves to cookie sessions,
+        # `*` must become an explicit origin list**, and `allow_credentials` must
+        # stop being False at the same time - the two go together or the browser
+        # rejects the response.
+        allow_origins=["*"],
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
