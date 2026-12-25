@@ -141,9 +141,10 @@ def test_the_fill_walks_the_book_in_order_and_records_every_refusal():
     def build(n: int) -> dict:
         built.append(n)
         if n == 2:
-            return {"source": {"blob_id": "blob-1"},
-                    "chapters": [_chapter(2, questions=[{"q": "سؤال؟", "a": "جواب.", "page": 4}])]}
-        return {"source": {"blob_id": "blob-1"}, "chapters": [_chapter(n)]}
+            return {"source": {"blob_id": "blob-1"}, "render": {"ok": True, "problems": []},
+                "chapters": [_chapter(2, questions=[{"q": "سؤال؟", "a": "جواب.", "page": 4}])]}
+        return {"source": {"blob_id": "blob-1"}, "render": {"ok": True, "problems": []},
+                "chapters": [_chapter(n)]}
 
     result = fill.run_fill(
         spans=spans, stored=[], build=build, save=saved.append, on_beat=beats.append,
@@ -163,7 +164,8 @@ def test_a_build_that_raises_stops_the_fill_and_says_why():
     def build(n: int) -> dict:
         if n == 2:
             raise RuntimeError("every bucket is spent")
-        return {"source": {"blob_id": "blob-1"}, "chapters": [_chapter(n)]}
+        return {"source": {"blob_id": "blob-1"}, "render": {"ok": True, "problems": []},
+                "chapters": [_chapter(n)]}
 
     result = fill.run_fill(spans=spans, stored=[], build=build, save=lambda rows: None)
     assert [w["n"] for w in result["written"]] == [1]
@@ -192,3 +194,19 @@ def test_a_row_carries_only_columns_the_table_has():
     assert row["neurons"] == 4200
     assert row["chapter_n"] == 1
     assert row["quality_tier"] == "standard"
+
+
+def test_a_fill_without_a_bounds_verdict_stores_nothing():
+    """Half the admission is the page, and nobody looked at it.
+
+    A chapter in the store is served to every student of that book for as long as
+    the entry lives, so a fill that stores chapters whose pages were never checked
+    is a fill of unverified pages - and the count of them would look like success.
+    """
+    rows, refused = fill.rows_for(
+        {"chapters": [_chapter(1), _chapter(2)]}, blob_id="blob-1", prompt_version="v1",
+        brief=BRIEF,
+    )
+    assert rows == []
+    assert [r["n"] for r in refused] == [1, 2]
+    assert refused[0]["verdict"]["reasons"][0]["code"] == "render_missing"

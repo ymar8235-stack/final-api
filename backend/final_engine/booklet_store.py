@@ -96,6 +96,9 @@ def entry(
         "prompt_version": str(prompt_version),
         "chapter": chapter,
         "admission": verdict,
+        # the bounds verdict the chapter was kept on, in its own column: the store
+        # can then say, years later, that the page was checked and by what
+        "render": render,
     }
 
 

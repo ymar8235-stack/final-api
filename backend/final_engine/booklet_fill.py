@@ -69,6 +69,30 @@ def rows_for(
     """
     rows: list[dict] = []
     refused: list[dict] = []
+    if not isinstance(render, dict):
+        # No bounds verdict means nobody has looked at the page, and a chapter in
+        # the store is served to every student of that book for as long as the
+        # entry lives. Refusing is the only safe answer: the renderer's verdict is
+        # half the admission, and a fill that stores without it is a fill of
+        # unverified pages.
+        return [], [
+            {
+                "n": chapter.get("n"),
+                "verdict": {
+                    "admitted": False,
+                    "reasons": [
+                        {
+                            "code": "render_missing",
+                            "where": "pdf",
+                            "detail": "no bounds verdict: the page was never checked",
+                        }
+                    ],
+                },
+                "cost": chapter.get("cost") or {},
+            }
+            for chapter in (model.get("chapters") or [])
+            if isinstance(chapter, dict)
+        ]
     for chapter in model.get("chapters") or []:
         if not isinstance(chapter, dict):
             continue
@@ -191,7 +215,8 @@ def run_fill(
     """Fill a book's store, one chapter at a time, and say what happened.
 
     `build(n)` returns a booklet model for chapter `n` (one chapter, built on its
-    own so a failure costs a chapter and not a book). `save(rows)` writes the rows
+    own so a failure costs a chapter and not a book), rendered, with the
+    renderer's bounds verdict under `model["render"]`. `save(rows)` writes the rows
     the store accepted. Both are the caller's, because the worker owns how a
     chapter is built and how a row is written - what lives here is the order, the
     refusals and the record, which is the part that has to be right.
@@ -226,6 +251,10 @@ def run_fill(
             blob_id=(model.get("source") or {}).get("blob_id"),
             quality_tier=tier,
             prompt_version=prompts.PROMPT_VERSION,
+            # the builder renders the chapter and hands its verdict back with the
+            # model: a chapter whose page was never checked is not storable, and
+            # the fill must not be the place that decides to skip the check
+            render=model.get("render"),
         )
         if rows:
             save(rows)

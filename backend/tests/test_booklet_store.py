@@ -230,3 +230,13 @@ def test_a_prompt_bump_invalidates_every_stored_chapter():
     assert before != after
     # and the digest is what a stored row is keyed by, not a hand-written number
     assert prompts.PROMPT_VERSION == prompts._prompt_digest()
+
+
+def test_the_row_keeps_the_bounds_verdict_it_was_kept_on():
+    """The render column is not decoration: years later the store has to be able
+    to say the page was checked, and what the check said."""
+    row = store.entry(_chapter(), blob_id="blob-1", chapter_n=1, quality_tier="standard",
+                      prompt_version="v1", brief=BRIEF,
+                      render={"ok": True, "problems": [], "fills": [100, 99, 99]})
+    assert row["render"]["ok"] is True
+    assert row["admission"]["checks"]["rendered"] is True
