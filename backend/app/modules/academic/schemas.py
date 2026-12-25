@@ -134,6 +134,24 @@ class AssessmentOut(BaseModel):
     location: str | None
 
 
+class AssessmentPatch(BaseModel):
+    """Every field optional: a patch says what changed, not what the row is."""
+
+    kind: str | None = None
+    title: str | None = None
+    due_at: datetime | None = None
+    weight_pct: float | None = Field(default=None, gt=0, le=100)
+    location: str | None = None
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def known_kind(self) -> AssessmentPatch:
+        allowed = {"midterm", "final", "quiz", "assignment", "project", "practical"}
+        if self.kind is not None and self.kind not in allowed:
+            raise ValueError(f"kind must be one of {sorted(allowed)}")
+        return self
+
+
 class SubjectIn(BaseModel):
     title_ar: str = Field(min_length=1, max_length=200)
     title_en: str | None = Field(default=None, max_length=200)

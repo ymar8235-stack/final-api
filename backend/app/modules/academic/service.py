@@ -14,9 +14,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import door
-from app.core.errors import Conflict, ValidationFailed
+from app.core.errors import Conflict, NotFound, ValidationFailed
 from app.modules.academic.models import Assessment, ClassSession, StudentProfile, Subject
-from app.modules.academic.schemas import AcademicProfileIn, AssessmentIn, SessionIn, SubjectIn
+from app.modules.academic.schemas import (
+    AcademicProfileIn,
+    AssessmentIn,
+    AssessmentPatch,
+    SessionIn,
+    SubjectIn,
+)
 from app.modules.catalog import service as catalog_service
 
 
@@ -167,10 +173,60 @@ def add_session(db: Session, subject_id: uuid.UUID, payload: SessionIn) -> Class
     return session
 
 
-def add_assessment(db: Session, subject_id: uuid.UUID, payload: AssessmentIn) -> Assessment:
+def add_assessment(
+    db: Session, subject_id: uuid.UUID, payload: AssessmentIn
+) -> tuple[Assessment, bool]:
+    """The assessment, and whether it is new.
+
+    **A second identical POST returns the row that is already there.** Without that,
+    a student who taps save twice - or retries after a timeout - has two finals on
+    the same day, and until now there was no route that could remove one. The tuple
+    lets the route answer 201 for a new row and 200 for the one it found, which is
+    the difference the client needs to tell "saved" from "already saved".
+    """
     subject = door.get_subject(db, subject_id)
+    existing = db.scalar(
+        select(Assessment).where(
+            Assessment.subject_id == subject.id,
+            Assessment.kind == payload.kind,
+            Assessment.title.is_not_distinct_from(payload.title),
+            Assessment.due_at.is_not_distinct_from(payload.due_at),
+        )
+    )
+    if existing is not None:
+        return existing, False
     assessment = Assessment(subject_id=subject.id, **payload.model_dump())
     db.add(assessment)
     db.commit()
     db.refresh(assessment)
+    return assessment, True
+
+
+def _own_assessment(db: Session, subject_id: uuid.UUID, assessment_id: uuid.UUID) -> Assessment:
+    """One assessment, if it belongs to this subject and this student."""
+    door.get_subject(db, subject_id)
+    assessment = db.scalar(
+        select(Assessment).where(
+            Assessment.id == assessment_id, Assessment.subject_id == subject_id
+        )
+    )
+    if assessment is None:
+        raise NotFound("مفيش امتحان بالرقم ده في المادة دي.")
     return assessment
+
+
+def update_assessment(
+    db: Session, subject_id: uuid.UUID, assessment_id: uuid.UUID, payload: "AssessmentPatch"
+) -> Assessment:
+    assessment = _own_assessment(db, subject_id, assessment_id)
+    for key, value in payload.model_dump(exclude_unset=True).items():
+        setattr(assessment, key, value)
+    db.commit()
+    db.refresh(assessment)
+    return assessment
+
+
+def delete_assessment(db: Session, subject_id: uuid.UUID, assessment_id: uuid.UUID) -> None:
+    assessment = _own_assessment(db, subject_id, assessment_id)
+    db.delete(assessment)
+    db.commit()

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
 
 from app.access import door
@@ -16,6 +16,7 @@ from app.api.deps import student_db
 from app.modules.academic import service
 from app.modules.academic.schemas import (
     AcademicProfileIn,
+    AssessmentPatch,
     AcademicProfileOut,
     AssessmentIn,
     AssessmentOut,
@@ -80,6 +81,42 @@ def add_session(subject_id: uuid.UUID, payload: SessionIn, db: Session = Depends
     status_code=status.HTTP_201_CREATED,
 )
 def add_assessment(
-    subject_id: uuid.UUID, payload: AssessmentIn, db: Session = Depends(student_db)
+    subject_id: uuid.UUID,
+    payload: AssessmentIn,
+    response: Response,
+    db: Session = Depends(student_db),
 ) -> AssessmentOut:
-    return AssessmentOut.model_validate(service.add_assessment(db, subject_id, payload))
+    """Create it, or hand back the identical one that is already there.
+
+    `201` for a new row, `200` for an existing one: the client can tell "saved"
+    from "already saved", and a double tap cannot leave a student with two finals.
+    """
+    assessment, created = service.add_assessment(db, subject_id, payload)
+    if not created:
+        response.status_code = status.HTTP_200_OK
+    return AssessmentOut.model_validate(assessment)
+
+
+@router.patch(
+    "/subjects/{subject_id}/assessments/{assessment_id}", response_model=AssessmentOut
+)
+def patch_assessment(
+    subject_id: uuid.UUID,
+    assessment_id: uuid.UUID,
+    payload: AssessmentPatch,
+    db: Session = Depends(student_db),
+) -> AssessmentOut:
+    """Correct a date the student mistyped. Every field is optional."""
+    return AssessmentOut.model_validate(
+        service.update_assessment(db, subject_id, assessment_id, payload)
+    )
+
+
+@router.delete(
+    "/subjects/{subject_id}/assessments/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def remove_assessment(
+    subject_id: uuid.UUID, assessment_id: uuid.UUID, db: Session = Depends(student_db)
+) -> Response:
+    service.delete_assessment(db, subject_id, assessment_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
