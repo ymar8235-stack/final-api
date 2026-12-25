@@ -25,6 +25,7 @@ import contextvars
 import copy
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
@@ -285,6 +286,7 @@ def write_chapter(
             max_tokens=3000,
         ))
     understanding = readings[0] if len(readings) == 1 else merge_understandings(readings, title_ar=title_ar)
+    _plan_clock = time.time()
     if plan is None:
         # The reading call plans the chapter it just read: it is the only call that
         # has the chapter, and a separate planner re-read its own summary for a
@@ -294,8 +296,11 @@ def write_chapter(
             understanding, n=n, title_ar=title_ar,
             page_start=page_start, page_end=page_end, brief=brief,
         )
+    print(f"[booklet] plan_from_understanding {time.time() - _plan_clock:.1f}s", flush=True)
+    _plan_clock = time.time()
     plan = planner.fix_budget(plan, max(2, round(brief.get("pages", 0) / max(1, brief.get("chapters", 12))) or 6))
     skeleton = planner.writer_view(plan)
+    print(f"[booklet] fix_budget+writer_view {time.time() - _plan_clock:.1f}s", flush=True)
     topics = [t for t in (plan.get("topics") or []) if isinstance(t, dict)]
     if not topics:
         # A plan with no topics is still a chapter: write it in one section over
@@ -1352,8 +1357,22 @@ def build_booklet(
         # question bank failed verification for «0 سؤالًا بدل 15» and was dropped
         # before the bank was ever attached.
         brief = {**brief, "questions_per_chapter": 0}
+    import time as _time
+
+    def _t(label: str, started: float) -> float:
+        # Elapsed, not a marker. "entering planning" says where it stopped;
+        # "planning 0.3s" against "planning 412s" says whether it is stuck or
+        # merely slow, and those are different fixes. On a tenth of a core, slow
+        # is the likelier of the two.
+        now = _time.time()
+        print(f"[booklet] {label} {now - started:.1f}s", flush=True)
+        return now
+
+    _clock = _time.time()
     pages_text = pages_from_segments(segments)
+    _clock = _t("pages_from_segments", _clock)
     spans = resolve_chapter_spans(segments, title_ar=title_ar)
+    _clock = _t("resolve_chapter_spans", _clock)
     if chapters:
         # Chapter on demand is the default shape: a student asks for the chapter
         # he is studying, which is two or three requests and fits any quota.
@@ -1395,7 +1414,9 @@ def build_booklet(
             continue
         if on_progress:
             on_progress("writing", 10 + int(80 * i / total))
+        _clock = _time.time()
         text = chapter_text(pages_text, span["page"], span["page_end"])
+        _clock = _t(f"chapter_text chapter {span['n']}", _clock)
         if not text.strip():
             dropped.append({"n": span["n"], "reason": "no readable text"})
             continue
