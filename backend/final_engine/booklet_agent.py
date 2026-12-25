@@ -1369,6 +1369,19 @@ def build_booklet(
         return now
 
     _clock = _time.time()
+    # The call log starts here, in the engine, and not only in the caller. It is a
+    # ContextVar, so it belongs to the thread that makes the calls; a caller that
+    # forgets to start it gets `calls() == []`, and then every chapter's cost reads
+    # zero - a number that looks like a measurement and is the absence of one.
+    # Three times tonight a function existed and its caller never called it, so
+    # this is the one place that can be fixed for every caller at once.
+    #
+    # `neurons_spent()` reading zero is not the same thing: the pool can honestly
+    # spend nothing (gemini reports no neurons). Zero because nothing was spent is
+    # a fact; zero because nobody counted is a bug, and only the count tells them
+    # apart.
+    llm.start_calls()
+
     pages_text = pages_from_segments(segments)
     _clock = _t("pages_from_segments", _clock)
     spans = resolve_chapter_spans(segments, title_ar=title_ar)
