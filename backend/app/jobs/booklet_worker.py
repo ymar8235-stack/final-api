@@ -1059,12 +1059,12 @@ def _pdf_pages(data: bytes) -> int:
 # `running`: the most expensive kind of wrong answer, because it looks like work
 # and it blocks the worker. The build deadline is 20 minutes, so 15 minutes of
 # silence is already past it.
-# TEMPORARY, 2026-12-25: off, because the progress write cannot currently show
-# that a job is alive and the watchdog has therefore killed three jobs tonight
-# that were making model calls. It is not a bad rule; it is a rule applied to a
-# row that cannot answer it. Set FINAL_BOOKLET_STALL_SECONDS=900 to bring it back
-# once the write is proven to land.
-STALL_SECONDS = int(os.environ.get("FINAL_BOOKLET_STALL_SECONDS", "0"))
+# Back on. It was switched off for one night because a job could sit with a
+# motionless row while genuinely working - and the cause turned out to be an
+# infinite loop in the planner, not a slow call: four kills, four genuinely
+# wedged jobs. A log that stops in the middle of a sequence is the signature of a
+# spin, and the watchdog was right every time.
+STALL_SECONDS = int(os.environ.get("FINAL_BOOKLET_STALL_SECONDS", "900"))
 
 # The claim guard needs a real window even while the watchdog is off: "another
 # job is running and moved recently" is what keeps one job at a time.
