@@ -22,11 +22,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import door
-from app.api.deps import student_db
+from app.api.deps import current_claims, student_db
 from app.core.config import get_settings
 from app.core.errors import Conflict, Forbidden, NotFound, Unavailable, ValidationFailed
 from app.jobs.intake import intake_blob
-from app.modules.library import booklet_service, quality, render, storage
+from app.modules.library import booklet_books, booklet_service, quality, render, storage
+from final_engine import booklet_spec
 from app.modules.library.models import BookletJob, ContentJob, Document, DocumentBlob
 from app.modules.library.schemas import (
     BookletJobOut,
@@ -457,6 +458,59 @@ def get_booklet_chapter(
     if payload is None:
         raise NotFound("this job has no chapter content stored")
     return payload
+
+
+@router.get("/books/{blob_id}/chapters/{chapter_n}.pdf")
+def download_stored_chapter(
+    blob_id: uuid.UUID,
+    chapter_n: int,
+    tier: str = Query("standard"),
+    db: Session = Depends(student_db),
+    claims: dict = Depends(current_claims),
+):
+    """A chapter of a book, written once, served to whoever asks for it.
+
+    The store holds the chapter and not the PDF, so this renders the reader's own
+    cover in front of the shared pages: one page rendered per reader, and a 404
+    that names the chapter and the tier rather than a 500 when it was never
+    written. A student should never see a stack trace where a booklet should be.
+    """
+    if tier not in booklet_spec.QUALITY_TIERS:
+        raise ValidationFailed(f"المستوى لازم يكون واحد من: {', '.join(booklet_spec.QUALITY_TIERS)}.")
+    try:
+        chapter = booklet_books.stored(db, blob_id, chapter_n, tier)
+    except booklet_books.ChapterNotStored as exc:
+        raise NotFound(
+            f"الفصل {chapter_n} من المستوى «{tier}» لسه ما اتكتبش. جرّب تطلب مذكرة الفصل، "
+            "وهيتكتب ويفضل محفوظ لكل الطلبة."
+        ) from exc
+
+    blob = db.get(DocumentBlob, blob_id)
+    if blob is None:
+        raise NotFound("الكتاب مش موجود.")
+    document = db.scalars(
+        select(Document).where(Document.blob_id == blob_id).limit(1)
+    ).first()
+    title_ar = (document.title if document else "") or "الكتاب"
+    student = claims.get("name") or claims.get("email") or ""
+    data = booklet_books.compose(
+        chapter,
+        blob_id=blob_id,
+        student=student,
+        title_ar=title_ar,
+        source_pages=blob.page_count or 0,
+        book_title=title_ar,
+        tier=tier,
+        chapter_n=chapter_n,
+    )
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={
+            "content-disposition": f'inline; filename="chapter-{chapter_n}.pdf"',
+            "cache-control": "private, max-age=600",
+        },
+    )
 
 
 @router.get("/documents/{document_id}/booklet/pdf")

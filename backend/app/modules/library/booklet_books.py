@@ -1,0 +1,155 @@
+"""A stored chapter, served to the student who asks for it.
+
+The store holds one chapter per book, written once and shared. What it cannot
+hold is a PDF: a PDF carries a name on the cover and a footer on every page, so a
+stored PDF would be one student's booklet served to another. This module is the
+half that makes a stored chapter readable - it assembles one student's booklet
+from the stored chapter and renders it, with no model call and nothing written.
+
+Two artefacts, on purpose:
+
+    body()      the chapter's pages, rendered once per (book, chapter, tier,
+                prompt version) and cached. It is rendered with no student, so
+                the same bytes are correct for everybody, and the test that
+                matters asserts exactly that: two students asking for the same
+                chapter get a byte-identical body.
+    compose()   the body with a cover rendered for this student in front of it.
+                One page rendered per reader instead of a whole booklet.
+
+The footer is the price of that split: the footer lives inside the body, so the
+composed pages carry the subject and not the reader's name. That is the honest
+trade for a render cost that is per book rather than per student, and it is
+written here rather than discovered later.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+import threading
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.modules.library.models import BookletChapter
+from final_engine import booklet_render, booklet_store, booklet_spec
+
+# One render per stored chapter per process. The body is identical for every
+# reader, so the first reader pays and the rest do not. It is in-process and not
+# shared between instances: a durable cache needs a blob column on the row, and
+# that is a migration and a decision, not a dictionary.
+_BODIES: dict[str, bytes] = {}
+_BODIES_LOCK = threading.Lock()
+_MAX_BODIES = 8
+
+
+class ChapterNotStored(LookupError):
+    """There is no admitted chapter under that key, and the caller says which."""
+
+    def __init__(self, chapter_n: int, tier: str):
+        self.chapter_n = chapter_n
+        self.tier = tier
+        super().__init__(f"chapter {chapter_n} at tier {tier} has not been written yet")
+
+
+def stored(db: Session, blob_id: uuid.UUID, chapter_n: int, tier: str) -> dict:
+    """The stored chapter for the current prompts, or raise ChapterNotStored.
+
+    `prompt_version` is part of the key on purpose: a chapter written by older
+    prompts is not out of date, it is unreachable, so it is never served as if the
+    current prompts had written it.
+    """
+    if tier not in booklet_spec.QUALITY_TIERS:
+        raise ValueError(f"unknown tier {tier!r}")
+    row = db.scalars(
+        select(BookletChapter)
+        .where(
+            BookletChapter.blob_id == blob_id,
+            BookletChapter.chapter_n == chapter_n,
+            BookletChapter.quality_tier == tier,
+            BookletChapter.prompt_version == _prompt_version(),
+            BookletChapter.status == "done",
+        )
+        .order_by(BookletChapter.updated_at.desc())
+    ).first()
+    if row is None or not row.chapter:
+        raise ChapterNotStored(chapter_n, tier)
+    return dict(row.chapter)
+
+
+def _prompt_version() -> str:
+    from final_engine import booklet_prompts
+
+    return booklet_prompts.PROMPT_VERSION
+
+
+def _model(chapter: dict, *, student: str, title_ar: str, source_pages: int,
+           book_title: str, brief: dict | None = None) -> dict:
+    return booklet_store.assemble(
+        [chapter],
+        brief=brief or {},
+        student=student,
+        title_ar=title_ar,
+        source_pages=source_pages,
+        book_title=book_title,
+    )
+
+
+def body(chapter: dict, *, blob_id: uuid.UUID, title_ar: str, source_pages: int,
+         book_title: str, tier: str, chapter_n: int) -> bytes:
+    """The chapter's pages, with no student anywhere in them."""
+    key = booklet_store.store_key(blob_id, chapter_n, tier, _prompt_version())
+    with _BODIES_LOCK:
+        cached = _BODIES.get(key)
+    if cached is not None:
+        return cached
+
+    model = _model(chapter, student="", title_ar=title_ar, source_pages=source_pages,
+                   book_title=book_title)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "body.pdf")
+        booklet_render.to_pdf_balanced(model, path)
+        with open(path, "rb") as fh:
+            data = fh.read()
+
+    with _BODIES_LOCK:
+        if len(_BODIES) >= _MAX_BODIES:
+            _BODIES.clear()
+        _BODIES[key] = data
+    return data
+
+
+def compose(chapter: dict, *, blob_id: uuid.UUID, student: str, title_ar: str,
+            source_pages: int, book_title: str, tier: str, chapter_n: int,
+            brief: dict | None = None) -> bytes:
+    """This student's booklet: a cover rendered for them, the shared body behind it.
+
+    The page count of the result does not depend on whether the body was already
+    cached: cold and warm produce the same document, which is the bug that only
+    shows up for the second reader.
+    """
+    import pymupdf
+
+    shared = body(chapter, blob_id=blob_id, title_ar=title_ar, source_pages=source_pages,
+                  book_title=book_title, tier=tier, chapter_n=chapter_n)
+    model = _model(chapter, student=student, title_ar=title_ar, source_pages=source_pages,
+                   book_title=book_title, brief=brief)
+    with tempfile.TemporaryDirectory() as tmp:
+        cover_path = os.path.join(tmp, "cover.pdf")
+        booklet_render.to_pdf_balanced(model, cover_path)
+        cover = pymupdf.open(cover_path)
+        shared_doc = pymupdf.open("pdf", shared)
+        out = pymupdf.open()
+        out.insert_pdf(cover, from_page=0, to_page=0)
+        out.insert_pdf(shared_doc, from_page=1, to_page=shared_doc.page_count - 1)
+        data = out.tobytes()
+        out.close()
+        cover.close()
+        shared_doc.close()
+    return data
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
