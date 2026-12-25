@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from . import booklet as extract
+from . import booklet_admission as admission
 from . import booklet_prompts as prompts
 from . import booklet_plan as planner
 from . import booklet_spec as spec
@@ -275,7 +276,7 @@ def write_chapter(
                 page_start=ws,
                 page_end=we,
                 page_mark=prompts.PAGE_MARK.format(page="12"),
-                brief=spec.brief_text(brief),
+                brief=spec.prose_brief_text(brief),
                 chapter_pages=planner.chapter_pages(brief),
                 spine=planner.spine_text(spine),
                 chapter_text=window_text,
@@ -326,11 +327,18 @@ def write_chapter(
         source_text = chapter_text(pages_map, lo, hi)
         if not source_text.strip():
             raise _NoSectionText(topic_title)
+        # The row moves before the call and after it, not only at the section
+        # boundary. A call has its own timeout, so no single call can hang - but a
+        # chain of five of them inside one section is five minutes of silence, and
+        # silence is indistinguishable from a wedge: a chapter sat at «writing,
+        # 10%» for half an hour tonight while it was working perfectly. `beat()`
+        # touches the row so "no progress in fifteen minutes" means what it says.
+        beat(topic_title)
         section = llm.complete_json(
             prompts.SECTION_PROMPT.format(
                 n=n,
                 title_ar=title_ar,
-                brief=spec.brief_text(brief),
+                brief=spec.prose_brief_text(brief),
                 skeleton=skeleton,
                 topic_title=topic_title,
                 pages="، ".join(str(p) for p in (span or [lo])) or str(lo),
@@ -344,10 +352,22 @@ def write_chapter(
             max_tokens=4096,
             retries=2,  # a 429 under concurrency is the rate limit, not a bad ask
         )
+        beat(topic_title)
         section.setdefault("title", topic_title)
         section.setdefault("page", lo)
         section["_model"] = llm.used_model()
         return section
+
+    def beat(topic_title: str = "") -> None:
+        """Touch the row so a slow chain of calls is never mistaken for a dead job.
+
+        The percentage does not move: this is a heartbeat, not progress, and a
+        number that jumps around while the work has not advanced is its own lie.
+        The timestamp is the signal, and the call count is in `llm.calls()` for
+        whoever writes the row.
+        """
+        if on_progress:
+            on_progress("writing", 10 + int(55 * len(sections) / total_topics))
 
     def keep(section: dict, index: int) -> None:
         with _draft_lock:
@@ -421,7 +441,7 @@ def write_chapter(
         frame = llm.complete_json(
             prompts.FRAME_PROMPT.format(
                 title_ar=title_ar,
-                brief=spec.brief_text(brief),
+                brief=spec.prose_brief_text(brief),
                 thesis=plan.get("thesis") or "",
                 sections_written="\n".join(
                     f"- {sec.get('title')}: " + " | ".join(str(c) for c in (sec.get("claims") or [])[:2])
@@ -442,7 +462,7 @@ def write_chapter(
         got = llm.complete_json(
             prompts.QUESTIONS_PROMPT.format(
                 title_ar=title_ar,
-                brief=spec.brief_text(brief),
+                brief=spec.prose_brief_text(brief),
                 body=_compact({"intro": frame.get("intro"), "points": frame.get("points")}, limit=6000),
                 questions_per_chapter=brief.get("questions_per_chapter", 10),
                 question_types="، ".join(brief.get("question_types") or ["short"]),
@@ -565,6 +585,29 @@ def write_chapter(
             brief=brief,
             title_ar=title_ar,
         )
+
+    # Two statements that cannot both be true are worse than any style defect: a
+    # student who reads only the wrong one learns the opposite of the truth. The
+    # chapter gets one repair against the book's own table and definitions; if that
+    # does not settle it, the store refuses it and a person looks.
+    from . import booklet_admission as admission
+
+    findings = admission.contradictions(chapter)
+    if findings:
+        chapter, report = _repair_contradiction(
+            chapter, findings,
+            pages_map=pages_map, source_pages=page_end, brief=brief,
+        )
+        if report.get("contradiction_unresolved"):
+            report.setdefault("warnings", []).append(
+                {
+                    "code": "contradiction",
+                    "where": "sections",
+                    "detail": report["contradiction_unresolved"],
+                    "fix": "مراجعة بشرية: الجملتين متناقضتين والكتاب مش بيحسم",
+                    "severity": "warn",
+                }
+            )
 
     report["repairs"] = repairs
     # A blocking failure that survived its repair is not a pass. The chapter is
@@ -693,6 +736,196 @@ def _repair_blocking_items(
         reverted["items_reverted"] = sorted(new_blocking)[:5]
         return before, reverted
     report["items_fixed"] = sum(len(v) for v in groups.values())
+    return chapter, report
+
+
+def chapter_prose(chapter: dict) -> str:
+    """The chapter's prose as one string, for quoting against and for the reader."""
+    parts = [str(chapter.get("intro") or "")]
+    for section in chapter.get("sections") or []:
+        if isinstance(section, dict):
+            parts.append(str(section.get("title") or ""))
+            parts.extend(str(p) for p in (section.get("explanation") or []))
+    for item in chapter.get("points") or []:
+        if isinstance(item, dict):
+            parts.append(str(item.get("text") or ""))
+    for item in chapter.get("definitions") or []:
+        if isinstance(item, dict):
+            parts.append(f"{item.get('term') or ''} {item.get('text') or ''}")
+    return "\n".join(p for p in parts if p.strip())
+
+
+def adversary(
+    chapter: dict,
+    *,
+    source_text: str,
+    max_tokens: int = 2000,
+) -> tuple[list[dict], int]:
+    """One reader whose job is to find what is wrong. Returns (findings, discarded).
+
+    The gate that cannot be written with string comparison: a definition with a
+    condition missing, a rule stated backwards in words that share nothing with
+    its contradiction. It is also the gate most likely to do harm, so a finding is
+    kept only when **both quotes are verbatim substrings of the chapter**. A model
+    that half-remembers a sentence and calls it a contradiction cannot stop a
+    chapter from being stored, because its quote is not in the text.
+
+    The findings are advisory until real chapters say otherwise: they are recorded
+    on every chapter, and only a finding whose quotes both check out is allowed to
+    refuse one.
+    """
+    prose = chapter_prose(chapter)
+    if len(prose.split()) < 40:
+        return [], 0
+    try:
+        got = llm.complete_json(
+            prompts.ADVERSARY_PROMPT.format(
+                chapter_text=prose[:9000],
+                source_text=(source_text or "")[:9000],
+            ),
+            system=prompts.ADVERSARY_SYSTEM,
+            max_tokens=max_tokens,
+        )
+    except (llm.LLMError, llm.LLMNotConfigured):
+        return [], 0
+    body = verify.normalize(prose)
+    findings: list[dict] = []
+    discarded = 0
+    for entry in got.get("findings") or []:
+        if not isinstance(entry, dict):
+            continue
+        statement = " ".join(str(entry.get("statement") or "").split())
+        against = " ".join(str(entry.get("against") or "").split())
+        quoted = verify.normalize(statement)
+        if len(quoted) < 25 or quoted not in body:
+            discarded += 1
+            continue
+        # A contradiction names another sentence, and that sentence has to be in
+        # the chapter too - both quotes checked is the whole defence against a
+        # model inventing a pair. An "unsupported" finding names a page or gives a
+        # reason instead, and there is nothing to look up, so only the statement
+        # itself is checked.
+        if str(entry.get("kind") or "") == "contradiction":
+            other = verify.normalize(against)
+            if len(other) >= 25 and other not in body:
+                discarded += 1
+                continue
+        findings.append(
+            {
+                "statement": statement[:200],
+                "kind": str(entry.get("kind") or "")[:20],
+                "against": against[:200],
+                "why": str(entry.get("why") or "")[:200],
+            }
+        )
+    return findings, discarded
+
+
+def _contradiction_evidence(chapter: dict) -> str:
+    """The book's own material in this chapter: its tables and its definitions.
+
+    A contradiction inside the chapter is usually settled by something else in the
+    chapter - the table that says direct means both move the same way. Sending the
+    two sentences alone asks the model to pick a favourite; sending the evidence
+    lets it point at the line that decides.
+    """
+    parts: list[str] = []
+    for section in chapter.get("sections") or []:
+        table = (section or {}).get("table") if isinstance(section, dict) else None
+        if not isinstance(table, dict):
+            continue
+        header = " | ".join(str(h) for h in (table.get("header") or []))
+        rows = " / ".join(" | ".join(str(c) for c in row) for row in (table.get("rows") or [])[:6])
+        if header or rows:
+            parts.append(f"جدول: {header} — {rows}")
+    for item in (chapter.get("definitions") or [])[:8]:
+        if isinstance(item, dict) and item.get("term"):
+            parts.append(f"تعريف: {item.get('term')} — {str(item.get('text') or '')[:160]}")
+    return _compact("\n".join(parts), limit=4000) if parts else "لا يوجد"
+
+
+def _repair_contradiction(
+    chapter: dict,
+    findings: list[dict],
+    *,
+    pages_map: dict[int, str],
+    source_pages: int,
+    brief: dict,
+) -> tuple[dict, dict]:
+    """Fix the wrong half of a contradiction, or leave it for a person.
+
+    The gate refuses a chapter that contradicts itself, and a faithful chapter of a
+    book with a typo in it would be refused for ever - a defective chapter turning
+    into a permanently unfillable one. So the finding gets one repair: which label
+    the book's own table and definitions support, and the wrong sentence rewritten
+    with the smallest change. A repair that cannot settle it leaves the chapter as
+    it was and says so, and the store refuses it with a reason a person can read.
+    """
+    from . import booklet_admission as admission
+
+    prior = report = _verify(chapter, pages_map=pages_map, source_pages=source_pages, brief=brief)
+    before = copy.deepcopy(chapter)
+    fixed_count = 0
+    for finding in findings[:2]:
+        detail = str(finding.get("detail") or "")
+        match = re.match(r"«(.+?)» says the opposite of (\S+): «(.+?)»", detail)
+        if not match:
+            continue
+        first_text, first_where, second_text = match.group(1), match.group(2), match.group(3)
+        try:
+            got = llm.complete_json(
+                prompts.CONTRADICTION_FIX_PROMPT.format(
+                    first=first_text,
+                    first_where=finding.get("where") or "؟",
+                    second=second_text,
+                    second_where=first_where,
+                    evidence=_contradiction_evidence(chapter),
+                ),
+                system=prompts.CONTRADICTION_SYSTEM,
+                max_tokens=800,
+            )
+        except (llm.LLMError, llm.LLMNotConfigured):
+            break
+        wrong = str(got.get("wrong") or "").strip()
+        fixed = str(got.get("fixed") or "").strip()
+        if not wrong or not fixed:
+            # nothing to apply: the book does not settle it, and guessing is how a
+            # booklet teaches the wrong label twice instead of once
+            report["contradiction_unresolved"] = detail[:200]
+            break
+        key = verify.normalize(wrong)[:60]
+        replaced = False
+        for section in chapter.get("sections") or []:
+            if not isinstance(section, dict):
+                continue
+            explanation = section.get("explanation") or []
+            for index, paragraph in enumerate(explanation):
+                if key and key in verify.normalize(str(paragraph)):
+                    explanation[index] = fixed
+                    section["explanation"] = explanation
+                    replaced = True
+                    break
+            if replaced:
+                break
+        if not replaced:
+            report["contradiction_unresolved"] = detail[:200]
+            break
+        fixed_count += 1
+
+    if not fixed_count:
+        return before, report
+    after = _verify(chapter, pages_map=pages_map, source_pages=source_pages, brief=brief)
+    report = _carry(prior, after)
+    # `_carry` merges the verifier's own fields, so the counter goes back on after
+    # it: a repair that reports nothing repaired reads like a repair that never ran
+    report["contradiction_fixed"] = fixed_count
+    # the repair has to survive the gate it was made for: a rewrite that leaves a
+    # contradiction, or that introduced a claim the book does not carry, is thrown
+    # away and the chapter ships as written, refused by the store with its reason
+    if admission.contradictions(chapter):
+        reverted = _carry(prior, _verify(before, pages_map=pages_map, source_pages=source_pages, brief=brief))
+        reverted["contradiction_reverted"] = "still contradicts itself after the repair"
+        return before, reverted
     return chapter, report
 
 
@@ -993,7 +1226,7 @@ def book_questions(
     got = llm.complete_json(
         prompts.QUESTIONS_PROMPT.format(
             title_ar=title_ar,
-            brief=spec.brief_text(brief),
+            brief=spec.prose_brief_text(brief),
             body=(body or title_ar)[:12000],
             questions_per_chapter=want,
             question_types="\u060c ".join(brief.get("question_types") or ["short", "mcq"]),
@@ -1166,6 +1399,10 @@ def build_booklet(
         if not text.strip():
             dropped.append({"n": span["n"], "reason": "no readable text"})
             continue
+        # What this chapter cost, measured where it was spent. The number decides
+        # how many books fit in a day, so it is recorded per chapter and travels
+        # with the chapter into the store row.
+        cost_before = (len(llm.calls()), llm.neurons_spent())
         if writer == "extraction_first":
             chapter, report = _chapter_extraction_first(
                 span=span,
@@ -1211,6 +1448,37 @@ def build_booklet(
                 )
             if q_dropped:
                 report.setdefault("drops", []).extend(q_dropped)
+        chapter["cost"] = {
+            "calls": max(0, len(llm.calls()) - cost_before[0]),
+            "neurons": max(0, llm.neurons_spent() - cost_before[1]),
+        }
+        # Whether this chapter is complete enough to be the only copy we ever
+        # serve. Recorded on the chapter and not enforced here, because the store
+        # is what refuses and it does not exist yet - but a verdict nobody can see
+        # is a gate that is not there, and the first fill has to be measured
+        # against it before a single chapter is kept.
+        # One reader per chapter whose job is to find what is wrong, run here and
+        # not inside the writer: it is an admission gate, and the writer's job is
+        # to write. Advisory until real chapters say otherwise - every finding is
+        # recorded, and only one whose quotes both appear in the chapter is
+        # allowed to refuse it.
+        findings, discarded = adversary(
+            chapter,
+            source_text=chapter_text(pages_text, chapter.get("page_start") or 1,
+                                     chapter.get("page_end") or 1),
+        )
+        report["adversary"] = {"findings": findings, "discarded": discarded}
+        chapter["admission"] = admission.admit(
+            chapter,
+            plan=chapter.get("plan") or {},
+            brief=brief,
+            findings=findings,
+        )
+        report["admission"] = {
+            "admitted": chapter["admission"]["admitted"],
+            "why": admission.why_not(chapter["admission"]),
+            "checks": chapter["admission"]["checks"],
+        }
         chapters.append(chapter)
         if on_chapter:
             on_chapter(chapter)
@@ -1256,6 +1524,18 @@ def build_booklet(
             "readability_fixed": sum(int(r.get("readability_fixed") or 0) for r in reports),
             "duplicates_removed": sum(int(r.get("duplicates_removed") or 0) for r in reports),
             "dropped": dropped,
+            # How many chapters are complete enough to keep. The store refuses on
+            # this; here it is the number a fill is judged by, because a booklet
+            # that shipped with two of five chapters admitted is a booklet that
+            # filled two fifths of the library.
+            "admitted": sum(
+                1 for c in chapters if (c.get("admission") or {}).get("admitted")
+            ),
+            "not_admitted": [
+                {"n": c.get("n"), "why": admission.why_not(c.get("admission") or {})}
+                for c in chapters
+                if not (c.get("admission") or {}).get("admitted")
+            ][:10],
             "provider": llm.provider_label(),
         },
     }
@@ -1370,7 +1650,7 @@ def write_chapter_blocks(
             prompt = prompts.PARAGRAPH_PROMPT.format(
                 title_ar=title_ar,
                 topic_title=topic_title,
-                brief=spec.brief_text(brief),
+                brief=spec.prose_brief_text(brief),
                 source_text=source_text,
             )
             if want > 1:
@@ -1454,7 +1734,7 @@ def write_chapter_blocks(
         got = llm.complete_json(
             prompts.QUESTIONS_PROMPT.format(
                 title_ar=title_ar,
-                brief=spec.brief_text(brief),
+                brief=spec.prose_brief_text(brief),
                 body=body or title_ar,
                 questions_per_chapter=want,
                 question_types="\u060c ".join(brief.get("question_types") or ["short", "mcq"]),

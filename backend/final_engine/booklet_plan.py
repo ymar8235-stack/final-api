@@ -67,7 +67,7 @@ def build_plan(
             title_ar=title_ar,
             page_start=page_start,
             page_end=page_end,
-            brief=spec.brief_text(brief),
+            brief=spec.prose_brief_text(brief),
             chapter_pages=chapter_pages(brief),
             spine=spine_text(spine),
             understanding=_compact(understanding),

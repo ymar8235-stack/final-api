@@ -91,8 +91,148 @@ def normalize(brief: dict | None) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Which brief a prompt may see
+
+# The booklet is written once per (book, chapter, quality tier) and stored, and
+# that only works if the prose is a function of the book and the tier. So the
+# brief is split in two:
+#
+#   prose_brief_text      what a prompt that WRITES PROSE may see: the tier, and
+#                         nothing else about the person asking
+#   assembly_brief_text   everything that belongs to one student, applied when a
+#                         stored chapter is assembled for them
+#
+# The rule this exists to keep, and it is the one that decides whether the whole
+# idea works:
+#
+#     chapter prose must never depend on who is reading it.
+#
+# A student's name, goal, notes, emphasis, skip list and exam focus steer the
+# assembly and the per-student callout. If any of them reaches a prompt that
+# writes prose, two students of the same book need two different chapters, the
+# store holds one of them, and the second student is served the first student's
+# booklet - which is the defect that makes the store pointless.
+
+# Four variants per chapter, maximum, and only the ones we actually offer. The
+# tier is a closed string because it is part of the store's key: free text there
+# would be a cache that never hits.
+QUALITY_TIERS = ("standard", "brief", "deep", "exam")
+
+# What each tier is, in the words the writer already understands.
+TIER_DEPTH = {"standard": "medium", "brief": "brief", "deep": "deep", "exam": "medium"}
+
+# How big a chapter of each tier is, in booklet pages, and how many questions it
+# carries. These are the tier's own numbers, not the student's: a request for more
+# pages is a request for `deep`, and a request for fewer is a request for `brief`.
+# That keeps four chapters per book instead of one per student.
+TIER_PAGES = {"standard": 6, "brief": 4, "deep": 9, "exam": 6}
+TIER_QUESTIONS = {"standard": 15, "brief": 10, "deep": 20, "exam": 15}
+
+# The prose register is fixed for every tier. It is a real product limitation and
+# it is deliberate: a register the student chooses would change the prose, and a
+# per-student register cannot be part of a four-value key. When register matters
+# enough to offer, it becomes another tier, not another brief field.
+PROSE_REGISTER = "فصحى مبسطة"
+
+
+def tier_of(brief: dict) -> str:
+    """Which variant this booklet is, from the two switches the request exposes.
+
+    `depth` and `exam_focus` are declared choices, so they pick the tier; a page
+    count far from a tier's own size picks it too. Notes, goal, emphasis and the
+    skip list do not - they are not a variant, they are that student's own words,
+    and letting them pick the tier would put them back in the key through the side
+    door.
+    """
+    # Read the raw brief, not `normalize()`: normalisation keeps only the fields
+    # the request may set and drops `chapters`, which is added once the book is
+    # read - and the page count is per chapter, so it needs that number.
+    b = brief or {}
+    if b.get("exam_focus"):
+        return "exam"
+    depth = str(b.get("depth") or "medium")
+    if depth not in DEPTH_WORDS:
+        depth = "medium"
+    if depth == "deep":
+        return "deep"
+    if depth == "brief":
+        return "brief"
+    try:
+        pages = int(b.get("pages") or 0)
+        chapters = max(1, int(b.get("chapters") or 1))
+    except (TypeError, ValueError):
+        return "standard"
+    if pages:
+        per_chapter = pages / chapters
+        if per_chapter >= 9:
+            return "deep"
+        if per_chapter <= 4:
+            return "brief"
+    return "standard"
+
+
+def _questions_word(n: int) -> str:
+    """A count that inflects: «١٥ سؤالًا», not «١٥ سؤالاً»."""
+    from .booklet import arabic_digits
+    from .booklet_blocks import arabic_count
+
+    return arabic_digits(arabic_count(n, ("سؤال", "سؤالان", "أسئلة", "سؤالًا")))
+
+
+def prose_brief_text(brief: dict) -> str:
+    """The brief a prompt that writes prose may see. The tier, and nothing else.
+
+    Every prose prompt carries this and not `assembly_brief_text`, because this is
+    the text that decides what the stored chapter says. Two students with the same
+    tier get byte-identical prose briefs, which is what makes one stored chapter
+    serve both of them.
+    """
+    tier = tier_of(brief)
+    depth = TIER_DEPTH[tier]
+    lines = [
+        f"الحجم: نحو {TIER_PAGES[tier]} صفحات للفصل، بعمق {DEPTH_WORDS[depth]}.",
+        f"الأسلوب: {PROSE_REGISTER}، وبمصطلحات الكتاب نفسها.",
+        "الترتيب في كل فصل: شرح يبدأ من الفكرة، ثم مثال محلول، ثم جدول مقارنة لو "
+        "الكتاب بيفرّق بين حاجتين، وبعدين أسئلة في آخر الفصل بإجاباتها وأرقام صفحاتها.",
+        f"المطلوب في كل فصل: تعريفات، أمثلة محلولة، جداول مقارنة، و"
+        f"{_questions_word(TIER_QUESTIONS[tier])} (أسئلة مقالية قصيرة واختيار من متعدد).",
+        "الإجابات تكون مع الأسئلة، كل إجابة بجانبها رقم صفحتها في الكتاب.",
+    ]
+    return "\n".join(lines)
+
+
+def assembly_brief_text(brief: dict) -> str:
+    """Everything that belongs to one student. Assembly only, never a prose prompt.
+
+    This is the text the callout is written from - «ملاحظتك: …» and «ركّز على …» -
+    and what the assembler reads to decide how to lay the stored chapter out for
+    this student. It is here rather than in the writer because the writer's output
+    is shared: the same chapter, assembled differently for each reader.
+    """
+    b = normalize(brief)
+    lines = []
+    if b["notes"]:
+        lines.append(f"ملاحظتك: {b['notes']}")
+    if b["emphasis"]:
+        lines.append("ركّز على: " + "، ".join(b["emphasis"]) + ".")
+    if b["skip"]:
+        lines.append("مش محتاج: " + "، ".join(b["skip"]) + ".")
+    # The goal is printed only when the student chose it: the default goal is the
+    # product's sentence, and a booklet that opens with the product talking about
+    # itself under «ملاحظتك» reads like a form letter.
+    if b["goal"] and b["goal"] != BRIEF_DEFAULTS["goal"]:
+        lines.append(f"الهدف: {b['goal']}.")
+    return "\n".join(lines)
+
+
 def brief_text(brief: dict) -> str:
-    """The brief as one Arabic paragraph. Every prompt carries it verbatim."""
+    """The brief as one Arabic paragraph, for assembly and for the record.
+
+    NOT for a prompt that writes prose: see `prose_brief_text` above. This is the
+    whole brief, including the student's own words, and a prose prompt that reads
+    it makes the stored chapter personal to one reader.
+    """
     b = normalize(brief)
     wants = []
     if b["definitions"]:

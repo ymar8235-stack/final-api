@@ -117,6 +117,10 @@ h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
 .src { margin-top: 0; border: .5pt solid #dde2ea; border-radius: 1.6mm; padding: 3mm 4mm; margin-bottom: 3mm; }
 .src-h { font-family: "KufiX"; font-weight: 800; font-size: 9.4pt; color: #12233f; margin-bottom: 1mm; }
 .src-b { font-size: 8.8pt; line-height: 1.5; color: #3a4250; }
+.callout { margin-top: 4mm; background: #eefaf7; border-right: 1.4mm solid #0f766e; border-radius: 1.6mm; padding: 3mm 4mm; }
+.callout-h { font-family: "KufiX"; font-weight: 800; font-size: 9.4pt; color: #0f766e; margin-bottom: 1.2mm; }
+.callout ul { margin: 0; padding-right: 4.5mm; }
+.callout li { font-size: 9pt; line-height: 1.55; color: #12233f; margin-bottom: .6mm; }
 .howto { position: absolute; bottom: 14mm; right: 18mm; left: 18mm; background: #fdf1e6; border-right: 1.4mm solid #e8730c; padding: 3.2mm 4.5mm; }
 .howto h3 { margin: 0 0 2mm; font-size: 10.5pt; color: #12233f; font-weight: 800; }
 .howto ul { margin: 0; padding-right: 4.5mm; }
@@ -342,7 +346,8 @@ def _cover(model) -> str:
     if single:
         ch = chapters[0]
         title = ch.get("title_ar") or model["title_ar"]
-        under = f'<div class="cover-en">من كتاب: {_esc(model["title_ar"])}</div>'
+        book = (model.get("source") or {}).get("title_ar") or model["title_ar"]
+        under = f'<div class="cover-en">من كتاب: {_esc(book)}</div>'
         label = "مذكرة فصل · CHAPTER BOOKLET"
         head_ar, head_en = "محتويات الفصل", "IN THIS CHAPTER"
         rows = []
@@ -433,6 +438,20 @@ def _cover(model) -> str:
         if single
         else "كل فصل: شرح بمصطلحات الكتاب، وأمثلة محلولة، وجداول مقارنة، وأسئلة بإجاباتها."
     )
+    callout = str(model.get("callout") or "").strip()
+    callout_box = ""
+    if callout:
+        # The student's own words, once, at the top of what they read. This is the
+        # only per-student thing in a booklet made once per book: the prose is
+        # shared, the note is not.
+        items = "".join(
+            f"<li>{_esc(_callout_line(line))}</li>"
+            for line in callout.splitlines() if line.strip()
+        )
+        callout_box = f"""<div class="callout">
+      <div class="callout-h">ملاحظتك</div>
+      <ul>{items}</ul>
+    </div>"""
     return f"""
 <section class="cover">
   <div class="cover-band">
@@ -446,6 +465,7 @@ def _cover(model) -> str:
     <div class="sec-head"><span class="ar">{head_ar}</span><span class="en">{head_en}</span><span class="fill"></span><span class="en">صفحة الكتاب</span></div>
     <table class="idx"><colgroup><col style="width:9mm"><col><col style="width:58mm"><col style="width:14mm"></colgroup>{''.join(rows)}</table>
     {context_box}
+    {callout_box}
     <div class="howto">
       <h3>كيف تستخدم المذكرة</h3>
       <ul>
@@ -458,6 +478,19 @@ def _cover(model) -> str:
   <div class="cover-foot"><span>{_esc(model['student'])}</span><span class="o">مذكرة من الكتاب · لا تُقرأ بدل الكتاب</span></div>
 </section>
 """
+
+
+def _callout_line(line: str) -> str:
+    """One line of the student's note, without the label the box already carries.
+
+    The box is headed «ملاحظتك», so a first line that also opens with «ملاحظتك:»
+    reads as a form letter: the same word twice, one above the other.
+    """
+    text = (line or "").strip()
+    for label in ("ملاحظتك:", "ملاحظتك :", "ملاحظتي:", "ملاحظتي :"):
+        if text.startswith(label):
+            return text[len(label):].strip()
+    return text
 
 
 def _question_pages(items: list[str], per_page: int = 8) -> str:

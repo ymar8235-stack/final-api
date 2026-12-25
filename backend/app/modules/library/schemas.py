@@ -211,6 +211,10 @@ class CitationOut(BaseModel):
     quote: str | None = None
 
 
+# The one register the prose is written in. See `_register_is_fixed` below.
+SUPPORTED_REGISTER = "فصحى مبسطة"
+
+
 class BookletRequest(BaseModel):
     """What a client may ask for when it creates a booklet.
 
@@ -228,6 +232,13 @@ class BookletRequest(BaseModel):
     # What the student wants: pages, depth, examples, question count, topics to
     # emphasise. Normalised by final_engine.booklet_spec before it is stored.
     brief: dict | None = None
+    # `brief.register` used to be a choice, and the prose honoured it. It cannot
+    # any more: a register the student picks changes the prose, and the prose is
+    # written once per book and served to every student of it, so a per-student
+    # register has nowhere to live. The field is still accepted - a client that
+    # sends the default keeps working - and anything else is refused here, at the
+    # boundary, with a reason. A field that is accepted and ignored is worse than
+    # a field that is refused.
     # Which writer makes the chapter: `model_first` (a model writes it, the
     # verifier repairs and drops) or `extraction_first` (the book's own tables,
     # definitions and lists lifted by rules, a model asked only where the book
@@ -239,12 +250,26 @@ class BookletRequest(BaseModel):
     # each carrying its page, each passing the same gate the generated ones get.
     # Omitted means the writer's own questions, as shipped.
     questions: str | None = None
-    # A whole-book booklet is the most expensive operation in the system - five
-    # chapters of a real textbook, tens of thousands of tokens - and it used to be
-    # what an empty body meant. An API whose silence means "do the biggest thing"
-    # will do the biggest thing at the worst moment, and it did: a run meant for
-    # one chapter started a whole book. A whole-book request says so explicitly.
-    whole_book: bool = False
+
+    @field_validator("brief")
+    @classmethod
+    def _register_is_fixed(cls, brief: dict | None) -> dict | None:
+        """One register, and say so instead of ignoring what was asked for.
+
+        The booklet is written once per book: its prose cannot change with the
+        reader, so a student's register preference cannot reach it. Refusing is
+        honest; taking the field and writing something else is not.
+        """
+        if not brief:
+            return brief
+        register = brief.get("register")
+        if register is None or str(register).strip() in ("", SUPPORTED_REGISTER):
+            return brief
+        raise ValueError(
+            f"register is fixed at «{SUPPORTED_REGISTER}»: the booklet is written "
+            "once per book, so its Arabic cannot change with the reader. Drop the "
+            "field to get the default."
+        )
 
 
 class ChapterSectionOut(BaseModel):

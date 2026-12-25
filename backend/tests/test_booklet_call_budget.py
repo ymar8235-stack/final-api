@@ -247,3 +247,45 @@ def test_a_section_is_written_in_paragraphs_not_in_sentences():
         "a one-sentence paragraph is allowed for a definition or a standalone fact"
     )
     assert "اكتب أقل" in prompt, "if it cannot fill a paragraph it says less"
+
+
+def test_the_row_is_touched_around_every_section_call(monkeypatch):
+    """Five 60-second calls inside one section is five minutes of silence.
+
+    No single call can hang - each has its own timeout - but a chain of them looks
+    exactly like a wedged job from the row, which is how a chapter sat at
+    «writing, 10%» for half an hour tonight while it was working. A beat before and
+    after each call is what makes the stall watchdog able to tell them apart.
+    """
+    beats: list[int] = []
+    plan = _plan()
+
+    def fake(prompt, **kwargs):
+        if "اقرا الفصل كله" in prompt:
+            return {"title_ar": "فصل", "main_ideas": [{"idea": "فكرة", "why": "لأنها", "page": 1}],
+                    "plan": plan}
+        if "اكتب قسم واحد" in prompt:
+            n = len([1 for b in beats if b == 0])  # unused; keeps the shape explicit
+            return {"title": f"قسم {n + 1}", "page": 1,
+                    "explanation": ["المحاسبة بتسجل العملية المالية في دفتر منظم."],
+                    "example": None, "table": None}
+        if "اكتب مقدمة فصل" in prompt:
+            return {"intro": "الفصل ده بيشرح المحاسبة.", "points": [], "definitions": []}
+        if "اكتب أسئلة فصل" in prompt:
+            return {"questions": []}
+        return {}
+
+    monkeypatch.setattr(llm, "complete_json", fake)
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    monkeypatch.setattr(llm, "used_model", lambda: "stub")
+    try:
+        booklet_agent.write_chapter(
+            n=1, title_ar="فصل", page_start=1, page_end=PAGES, text=_text(),
+            brief={"pages": 4, "chapters": 1, "questions_per_chapter": 0},
+            book_title="كتاب",
+            on_progress=lambda stage, pct: beats.append(pct),
+        )
+    except Exception:
+        pass
+    # four sections, each beaten before and after its call
+    assert len(beats) >= 2 * PAGES, f"only {len(beats)} heartbeats for {PAGES} sections"

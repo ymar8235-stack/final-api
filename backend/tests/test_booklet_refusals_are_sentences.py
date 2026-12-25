@@ -109,7 +109,9 @@ def test_an_empty_body_is_not_a_whole_book(client):
 
     res = client.post(f"/v1/library/documents/{document_id}/booklet", json={}, headers=headers)
     assert res.status_code == 422, res.text
-    assert "whole_book" in res.json()["error"]["message"]
+    # the answer says what to send. `whole_book` is no longer a field a client can
+    # set at all, so the sentence names the chapter instead of a flag that is gone.
+    assert "الفصل" in res.json()["error"]["message"]
 
 
 def test_a_whole_book_from_a_client_is_forbidden(client):
@@ -124,9 +126,11 @@ def test_a_whole_book_from_a_client_is_forbidden(client):
     assert res.status_code == 202, res.text
     document_id = res.json()["document_id"]
 
+    # `whole_book` is not a field any more, so the shape that reaches the guard is
+    # a real request with no chapter in it
     res = client.post(
         f"/v1/library/documents/{document_id}/booklet",
-        json={"whole_book": True},
+        json={"regenerate": True},
         headers=headers,
     )
     assert res.status_code == 403, res.text

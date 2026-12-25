@@ -352,6 +352,75 @@ class BlobBytes(Base):
     )
 
 
+class BookletChapter(Base):
+    """One chapter of one book, written once and served to every reader.
+
+    The identity is `(blob_id, chapter_n, quality_tier, prompt_version)` and there
+    is nothing about a person in it. That is the whole product: a booklet made
+    once per book, and a second student of that book costs no model calls.
+
+    What it holds is the chapter, not a PDF. A PDF carries a name on the cover and
+    a footer on every page, so a stored PDF would be one student's booklet served
+    to another; the render happens at assembly, from this row.
+
+    `admission` is the verdict the chapter was kept on - reasons included - so a
+    stored chapter can still say why it was kept long after the run that wrote it.
+    A chapter that fails admission is never written here at all.
+    """
+
+    __tablename__ = "booklet_chapters"
+    __table_args__ = (
+        CheckConstraint("chapter_n >= 1", name="ck_booklet_chapters_chapter"),
+        CheckConstraint(
+            "quality_tier IN ('standard','brief','deep','exam')",
+            name="ck_booklet_chapters_tier",
+        ),
+        CheckConstraint(
+            "status IN ('queued','running','done','failed')", name="ck_booklet_chapters_status"
+        ),
+        CheckConstraint(
+            "code IS NULL OR code IN ('no_text','blocked','quota','model','render')",
+            name="ck_booklet_chapters_code",
+        ),
+        CheckConstraint("llm_calls >= 0", name="ck_booklet_chapters_calls"),
+        CheckConstraint("neurons >= 0", name="ck_booklet_chapters_neurons"),
+        UniqueConstraint(
+            "blob_id", "chapter_n", "quality_tier", "prompt_version",
+            name="uq_booklet_chapters_key",
+        ),
+        Index("ix_booklet_chapters_blob", "blob_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    blob_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_blobs.id", ondelete="CASCADE"), nullable=False
+    )
+    chapter_n: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Part of the key: a closed set of four, because free text is a cache that
+    # never hits.
+    quality_tier: Mapped[str] = mapped_column(String(16), nullable=False)
+    # A digest of the prompt bodies: editing a prompt makes the old chapters
+    # unreachable instead of serving them as current.
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="queued")
+    stage: Mapped[str] = mapped_column(String(20), nullable=False, server_default="queued")
+    chapter: Mapped[dict | None] = mapped_column(JSONB)
+    admission: Mapped[dict | None] = mapped_column(JSONB)
+    render: Mapped[dict | None] = mapped_column(JSONB)
+    error: Mapped[str | None] = mapped_column(Text)
+    code: Mapped[str | None] = mapped_column(String(20))
+    llm_calls: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    neurons: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class BookletJob(Base):
     """One generated مذكرة for one document.
 

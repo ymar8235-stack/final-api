@@ -106,6 +106,9 @@ def _stub(monkeypatch):
                     "definitions": chapter["definitions"]}
         if "اكتب أسئلة فصل" in prompt:
             return {"questions": []}
+        if "دوّر على الغلط" in prompt or "بتدوّر على الغلط" in prompt:
+            # the adversary that runs at admission: nothing wrong
+            return {"findings": []}
         # the repair prompt carries the chapter it is repairing
         n = int(_re.search(r'"n":\s*(\d+)', prompt).group(1))
         start = int(_re.search(r'"page_start":\s*(\d+)', prompt).group(1))

@@ -378,22 +378,22 @@ def create_booklet(
     numbers that point at pages nobody read.
     """
     document = door.get_document(db, document_id)
-    if body is not None and body.whole_book:
+    asked = {} if body is None else body.model_dump(exclude_none=True, exclude_defaults=True)
+    if not asked:
+        # Nothing to act on. The app's button sends an empty body, and an empty
+        # body is asking for the most expensive run in the system by accident:
+        # the answer is a sentence that says what to send, not a forbidden the
+        # client cannot act on.
+        raise ValidationFailed("حدد الفصل اللي عايزه، مثال: {\"chapter\": 3}.")
+    if body.chapter is None:
         # A whole book is an operator action, not something a student taps on a
-        # phone: five chapters of a real textbook is tens of thousands of tokens,
-        # and the app's button sends an empty body today. Requiring the service
-        # key means no client can start one however it is deployed, in whatever
-        # order, and it does not depend on another lane shipping first.
+        # phone: five chapters of a real textbook is tens of thousands of tokens.
+        # `BookletRequest` no longer carries a `whole_book` flag - omitting the
+        # chapter is the only way to ask - so the credential is what decides.
         if not _operator(x_service_key):
             raise Forbidden(
                 "المذكرة الكاملة بتتعمل من عندنا مش من التطبيق. اطلب الفصل اللي عايزه."
             )
-    elif body is None or body.chapter is None:
-        # A missing chapter used to mean the whole book. Silence must not buy the
-        # most expensive run in the system.
-        raise ValidationFailed(
-            "حدد الفصل اللي عايزه، أو ابطله وابعت whole_book: true بمفتاح الخدمة."
-        )
     try:
         job, fresh = booklet_service.request(
             db,

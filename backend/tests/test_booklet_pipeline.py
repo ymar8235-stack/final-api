@@ -295,6 +295,9 @@ def _stub_model(monkeypatch, *, first_chapter, repair=None, fix_section=None, fi
             if fix_item is not None:
                 return fix_item
             return {"items": []}
+        if "دوّر على الغلط" in prompt or "بتدوّر على الغلط" in prompt:
+            # the adversary: nothing wrong, which is the honest answer for a stub
+            return {"findings": []}
         if "من مذكرة الطالب اتكتب" in prompt:
             # the readability rewrite: every flagged section in one call, so the
             # answer is a list keyed by section index
