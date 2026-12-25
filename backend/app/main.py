@@ -18,16 +18,17 @@ settings = get_settings()
 
 
 def _mount_web_app(app: FastAPI) -> None:
-    """Serve the Flutter web bundle at `/app`, with the SPA fallback it needs.
+    """Serve the Flutter web bundle at the root, after every API route.
 
-    Flutter's router owns the paths under `/app`: `/app/library` is a screen, not a
-    file, so a plain static mount answers 404 for every route a student reaches by
-    tapping. The fallback hands back `index.html` for anything that is not a file,
-    and the API keeps `/v1` to itself - the mount is under a prefix, so no existing
-    route can be shadowed by it.
+    The bundle's `index.html` carries `<base href="/">`, so it resolves its assets
+    from the root: `/main.dart.js`, `/assets/...`, `/canvaskit/...`. Serving it
+    under a prefix would 404 every one of them, which looks like a blank app.
 
-    The bundle is committed and replaced by `scripts/publish_web.sh`. It is served
-    from the same service on purpose: no second host, no second deploy, no CORS.
+    The mount is added **last**, so `/v1`, `/health`, `/version`, `/docs` and
+    `/openapi.json` are matched first and keep their own handlers. Everything that
+    is not a file falls back to `index.html`, because Flutter's router owns those
+    paths - but never for the bundle's own files: a missing `main.dart.js` must be
+    a loud 404, not HTML the browser then tries to parse as JavaScript.
     """
     root = os.environ.get("FINAL_WEB_ROOT") or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "web"
@@ -35,25 +36,23 @@ def _mount_web_app(app: FastAPI) -> None:
     if not os.path.isdir(root):
         return
 
+    never_fallback = ("assets/", "canvaskit/", "icons/")
+
     class SpaStaticFiles(StaticFiles):
-        """Static files, with the app's own routes answered by its index.
-
-        Starlette raises on a missing file rather than returning a 404 response, so
-        both shapes are handled: a router path must not become a blank page.
-        """
-
         async def get_response(self, path: str, scope):
+            name = path.lstrip("/")
+            bundle_file = name.startswith(never_fallback)
             try:
                 response = await super().get_response(path, scope)
             except StarletteHTTPException as exc:
-                if exc.status_code == 404 and not path.startswith("assets/"):
+                if exc.status_code == 404 and not bundle_file:
                     return await super().get_response("index.html", scope)
                 raise
-            if response.status_code == 404 and not path.startswith("assets/"):
+            if response.status_code == 404 and not bundle_file:
                 return await super().get_response("index.html", scope)
             return response
 
-    app.mount("/app", SpaStaticFiles(directory=root, html=True), name="app")
+    app.mount("/", SpaStaticFiles(directory=root, html=True), name="web")
 
 
 def create_app() -> FastAPI:
@@ -82,8 +81,6 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    _mount_web_app(app)
-
     app.add_exception_handler(AppError, app_error_handler)
     app.include_router(api_router, prefix=settings.api_prefix)
 
@@ -94,6 +91,8 @@ def create_app() -> FastAPI:
         from app.api.demo import router as demo_router
 
         app.include_router(demo_router)
+
+
 
     # The booklet queue is drained in-process when no separate worker runs. Off by
     # default, because a laptop and a test run should not start a poller.
@@ -133,6 +132,12 @@ def create_app() -> FastAPI:
             # token from the outside.
             "jwt_key": hashlib.sha256(settings.jwt_secret.encode()).hexdigest()[:8],
         }
+
+    # Mounted last on purpose: a mount at "/" takes every path it is offered, so
+    # every API route - including /health and /version, which are declared below
+    # the routers - has to be registered before it, or it answers with the app's
+    # index page.
+    _mount_web_app(app)
 
     return app
 

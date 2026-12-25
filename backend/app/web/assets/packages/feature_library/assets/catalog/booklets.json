@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "universities": [
+    {
+      "id": "cairo",
+      "name": "جامعة القاهرة",
+      "city": "الجيزة",
+      "faculties": [
+        {
+          "id": "commerce",
+          "name": "كلية التجارة",
+          "years": [
+            {
+              "level": 1,
+              "label": "الفرقة الأولى",
+              "subjects": [
+                {
+                  "id": "econ",
+                  "name": "الاقتصاد",
+                  "code": "ECON101",
+                  "booklet": {
+                    "id": "bl-econ",
+                    "title": "مذكرات الاقتصاد",
+                    "status": "ready",
+                    "page_count": 42
+                  }
+                },
+                {
+                  "id": "acc",
+                  "name": "المحاسبة",
+                  "code": "ACC101",
+                  "booklet": {
+                    "id": "bl-acc",
+                    "title": "مذكرات المحاسبة",
+                    "status": "preparing"
+                  }
+                },
+                { "id": "stats", "name": "الإحصاء", "code": "STAT101" }
+              ]
+            },
+            {
+              "level": 2,
+              "label": "الفرقة الثانية",
+              "subjects": [
+                {
+                  "id": "fin",
+                  "name": "التمويل",
+                  "code": "FIN201",
+                  "booklet": {
+                    "id": "bl-fin",
+                    "title": "مذكرات التمويل",
+                    "status": "ready",
+                    "page_count": 58
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "law",
+          "name": "كلية الحقوق",
+          "years": [
+            {
+              "level": 1,
+              "label": "الفرقة الأولى",
+              "subjects": [
+                { "id": "civil", "name": "المدخل للقانون المدني", "code": "LAW101" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ain-shams",
+      "name": "جامعة عين شمس",
+      "city": "القاهرة",
+      "faculties": [
+        {
+          "id": "eng",
+          "name": "كلية الهندسة",
+          "years": [
+            {
+              "level": 1,
+              "label": "الفرقة الأولى",
+              "subjects": [
+                { "id": "math1", "name": "رياضيات 1", "code": "MTH101" },
+                { "id": "phys", "name": "الفيزياء", "code": "PHY101" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
