@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.access import door
 from app.core.errors import Conflict, NotFound, ValidationFailed
 from app.modules.academic.models import Assessment, ClassSession, StudentProfile, Subject
+from app.modules.library.models import Document
 from app.modules.academic.schemas import (
     AcademicProfileIn,
     AssessmentIn,
@@ -132,6 +133,88 @@ def add_subject(db: Session, payload: SubjectIn) -> Subject:
     db.commit()
     db.refresh(subject)
     return subject
+
+
+POINTS = {"document": 10, "artifact": 5, "subject": 2}
+
+
+def stats(db: Session) -> dict:
+    """The three numbers on the home screen, each with what it is made of.
+
+    **Every number here is a count of rows the student actually created.** There is
+    no activity log and no task table yet, so `streak_days` and
+    `weekly_completion_pct` are days-with-activity rather than days-with-study -
+    and the response says so in `basis`, because a number whose derivation is
+    hidden is a number we invented.
+
+    - `points`: 10 per uploaded document, 5 per study artifact, 2 per subject.
+    - `streak_days`: consecutive days up to today with any of those rows created.
+    - `weekly_completion_pct`: days with activity in the last seven, out of seven.
+    """
+    from datetime import date, datetime, timedelta, timezone
+
+    from app.modules.study.models import StudyArtifact
+
+    profile = door.require_profile(db)
+    documents = db.scalar(
+        select(func.count(Document.id)).where(Document.student_profile_id == profile.id)
+    ) or 0
+    subjects = db.scalar(
+        select(func.count(Subject.id)).where(Subject.student_profile_id == profile.id)
+    ) or 0
+    artifacts = db.scalar(
+        select(func.count(StudyArtifact.id)).where(
+            StudyArtifact.student_profile_id == profile.id
+        )
+    ) or 0
+
+    stamps: list = []
+    stamps += list(
+        db.scalars(
+            select(Document.created_at).where(Document.student_profile_id == profile.id)
+        )
+    )
+    stamps += list(
+        db.scalars(
+            select(Subject.created_at).where(Subject.student_profile_id == profile.id)
+        )
+    )
+    stamps += list(
+        db.scalars(
+            select(StudyArtifact.created_at).where(
+                StudyArtifact.student_profile_id == profile.id
+            )
+        )
+    )
+    days = {stamp.date() for stamp in stamps if stamp is not None}
+    today = datetime.now(timezone.utc).date()
+
+    streak = 0
+    cursor = today if today in days else today - timedelta(days=1)
+    while cursor in days:
+        streak += 1
+        cursor -= timedelta(days=1)
+
+    week = [today - timedelta(days=offset) for offset in range(7)]
+    active_week = sum(1 for day in week if day in days)
+
+    return {
+        "points": documents * POINTS["document"]
+        + artifacts * POINTS["artifact"]
+        + subjects * POINTS["subject"],
+        "streak_days": streak,
+        "weekly_completion_pct": round(active_week / 7 * 100),
+        "basis": {
+            "points": (
+                f"{POINTS['document']} per uploaded document, {POINTS['artifact']} per study "
+                f"artifact, {POINTS['subject']} per subject - {documents} documents, "
+                f"{artifacts} artifacts, {subjects} subjects"
+            ),
+            "streak_days": "consecutive days, up to today, on which you added something",
+            "weekly_completion_pct": f"{active_week} of the last 7 days had activity",
+        },
+        "counts": {"documents": documents, "subjects": subjects, "artifacts": artifacts},
+    }
 
 
 def list_assessments(db: Session, subject_id: uuid.UUID) -> list[Assessment]:

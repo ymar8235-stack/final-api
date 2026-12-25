@@ -39,6 +39,17 @@ def get_profile(db: Session = Depends(student_db)) -> AcademicProfileOut:
     return AcademicProfileOut.model_validate(door.require_profile(db))
 
 
+@router.get("/stats")
+def get_stats(db: Session = Depends(student_db)) -> dict:
+    """The three numbers on the home screen, with what each is computed from.
+
+    `basis` is part of the payload on purpose: the screen can label a number
+    honestly, and nobody has to read this file to find out that a streak counts
+    days with activity rather than hours of study.
+    """
+    return service.stats(db)
+
+
 @router.get("/subjects", response_model=list[SubjectOut])
 def list_subjects(db: Session = Depends(student_db)):
     return [SubjectOut.model_validate(s) for s in door.list_subjects(db)]
