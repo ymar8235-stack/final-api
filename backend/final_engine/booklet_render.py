@@ -214,7 +214,12 @@ table.cols2 { width: 100%; max-width: 100%; border-collapse: collapse; table-lay
    right edge and clipped mid-sentence. */
 table.cols2 td, table.cols2 td * { overflow-wrap: anywhere; word-break: break-word; }
 table.mcq2 { max-width: 100%; }
-table.cols2 > tbody > tr > td { width: 50%; vertical-align: top; padding: 0; }
+/* border-box, because the gutter below is padding inside a 50% cell: with the
+   default content-box the padding is ADDED to the 50%, the row becomes 100%+4mm,
+   and the table hangs 11.3pt into the left margin. Measured on page 5 of a real
+   chapter: two 255pt cards starting at x=31.2 against a 42.5 content edge, which
+   is exactly 4mm. */
+table.cols2 > tbody > tr > td { width: 50%; vertical-align: top; padding: 0; box-sizing: border-box; }
 /* the gutter is padding inside the cell, not spacing between them: spacing adds to
    the 100% width in a fixed layout and pushes the right column past the page edge */
 table.cols2 > tbody > tr > td:first-child { padding-inline-start: 4mm; }
