@@ -369,12 +369,22 @@ def fix_budget(plan: dict, target: int) -> dict:
         budget.setdefault(topic["id"], 1)
     total = sum(budget.values())
     while total > target:
+        # A pass that cannot reduce anything must end the loop. Every core topic
+        # sitting at 1 with the target below the topic count is the ordinary case
+        # for a plan with more topics than pages, and without this the `while`
+        # spins forever with no output: on a tenth of a core that is a job that
+        # hangs after its last model call, prints nothing, and looks exactly like
+        # a wedged worker. It cost every chapter written tonight.
+        changed = False
         for topic_id in reversed(core):
             if total <= target:
                 break
             if budget[topic_id] > 1:
                 budget[topic_id] -= 1
                 total -= 1
+                changed = True
+        if not changed:
+            break
     while total < target:
         for topic_id in core:
             if total >= target:
