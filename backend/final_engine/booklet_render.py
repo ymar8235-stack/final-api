@@ -97,7 +97,7 @@ h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
   font-family: "KufiX"; font-size: 8pt; color: #dfe5ee;
 }
 .chip b { color: #fff; font-weight: 700; }
-.cover-body { flex: 1; padding: 6.5mm 18mm 0; display: flex; flex-direction: column; }
+.cover-body { flex: 1; padding: 6.5mm 18mm 0; display: flex; flex-direction: column; justify-content: center; }
 .sec-head { display: flex; align-items: baseline; gap: 3mm; border-bottom: 1.2pt solid #12233f; padding-bottom: 1.6mm; margin-bottom: 3.5mm; }
 .sec-head .ar::before { content: ""; display: inline-block; width: 3.4mm; height: 3.4mm; background: #e8730c; margin-left: 2.8mm; vertical-align: middle; }
 .sec-head .ar { font-family: "KufiX"; font-weight: 800; font-size: 13.5pt; color: #12233f; }
@@ -121,7 +121,7 @@ h1, h2, h3, .cairo { font-family: "KufiX", sans-serif; }
 .callout-h { font-family: "KufiX"; font-weight: 800; font-size: 9.4pt; color: #0f766e; margin-bottom: 1.2mm; }
 .callout ul { margin: 0; padding-right: 4.5mm; }
 .callout li { font-size: 9pt; line-height: 1.55; color: #12233f; margin-bottom: .6mm; }
-.howto { position: static; margin: 6mm 0 14mm; background: #fdf1e6; border-right: 1.4mm solid #e8730c; padding: 3.2mm 4.5mm; }
+.howto { position: static; margin: 6mm 0 0; background: #fdf1e6; border-right: 1.4mm solid #e8730c; padding: 3.2mm 4.5mm; }
 .howto h3 { margin: 0 0 2mm; font-size: 10.5pt; color: #12233f; font-weight: 800; }
 .howto ul { margin: 0; padding-right: 4.5mm; }
 .howto li { font-size: 8.6pt; line-height: 1.5; margin-bottom: .7mm; }
