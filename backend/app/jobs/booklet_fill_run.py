@@ -22,7 +22,7 @@ from __future__ import annotations
 import tempfile
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.jobs.booklet_worker import _session, _segments
@@ -85,15 +85,31 @@ def fill_book(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
         return model
 
     def save(rows: list[dict]) -> None:
+        """Write the admitted chapters, and say what the database actually took.
+
+        An upsert rather than `do nothing`: the key is the whole identity of a
+        chapter, so a second fill of the same key is a repair, not a duplicate -
+        and a row left unreadable by an older writer is exactly what a re-fill is
+        for. The row count comes back from the database and is printed beside the
+        number we meant to write, because "stored 1 chapter" while the insert
+        matched nothing is the bug this file has already paid for once.
+        """
+        key_cols = ("blob_id", "chapter_n", "quality_tier", "prompt_version")
+        written = 0
         with _session() as session:
             for row in rows:
                 statement = pg_insert(BookletChapter).values(**row)
-                statement = statement.on_conflict_do_nothing(
-                    index_elements=["blob_id", "chapter_n", "quality_tier", "prompt_version"]
-                )
-                session.execute(statement)
+                statement = statement.on_conflict_do_update(
+                    index_elements=list(key_cols),
+                    set_={
+                        **{k: statement.excluded[k] for k in row if k not in key_cols},
+                        "updated_at": func.now(),
+                    },
+                ).returning(BookletChapter.id)
+                if session.execute(statement).first() is not None:
+                    written += 1
             session.commit()
-        print(f"[fill] stored {len(rows)} chapter(s)", flush=True)
+        print(f"[fill] stored {written} of {len(rows)} chapter(s)", flush=True)
 
     def beat(n: int) -> None:
         print(f"[fill] chapter {n} finished, moving on", flush=True)

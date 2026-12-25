@@ -94,6 +94,14 @@ def entry(
         "chapter_n": int(chapter_n),
         "quality_tier": quality_tier,
         "prompt_version": str(prompt_version),
+        # `done` is not a claim about the write, it is what this row means: a row
+        # only exists if it passed the gates above, and the read path looks for
+        # `done`. Leaving it to the column default wrote admitted chapters as
+        # `queued`, which the store then could not serve: the fill said "stored 1
+        # chapter" and the reader got the 404 sentence for a chapter that was in
+        # the table. A write nobody can read is not a write.
+        "status": "done",
+        "stage": "done",
         "chapter": chapter,
         "admission": verdict,
         # the bounds verdict the chapter was kept on, in its own column: the store

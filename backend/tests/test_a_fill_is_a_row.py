@@ -23,7 +23,7 @@ from sqlalchemy import text
 
 from app.core.errors import NotFound
 from app.jobs import booklet_fill_run as fill_run
-from app.modules.library.models import BookletFillJob
+from app.modules.library.models import BookletChapter, BookletFillJob
 from app.modules.ops import router as ops_router
 
 
@@ -157,3 +157,37 @@ def test_the_fill_takes_the_one_job_at_a_time_lock(client, db, monkeypatch):
     assert held == [True]
     db.expire_all()
     assert db.get(BookletFillJob, job.id).status == "done"
+
+
+def test_a_written_chapter_is_one_the_store_can_serve(client, db):
+    """The fill printed "stored 1 chapter" and the reader got the 404 sentence.
+
+    A row written without a status takes the column default `queued`, and the
+    store reads `done`: the chapter was in the table and unreachable, and the
+    fill's own record called it written. This is the test that catches that
+    class - write through the fill's path, read through the store's path.
+    """
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from final_engine import booklet_prompts, booklet_store as store
+    from app.modules.library import booklet_books
+    from tests.test_booklet_store import BRIEF, _chapter
+
+    document_id, blob_id = _book(client, db)
+    row = store.entry(
+        _chapter(),
+        blob_id=blob_id,
+        chapter_n=1,
+        quality_tier="standard",
+        prompt_version=booklet_prompts.PROMPT_VERSION,
+        brief=BRIEF,
+        render={"ok": True, "problems": []},
+    )
+    assert row["status"] == "done"
+    row = {k: v for k, v in row.items() if k != "key"}
+    db.execute(pg_insert(BookletChapter).values(**row))
+    db.commit()
+
+    served = booklet_books.stored(db, blob_id, 1, "standard")
+
+    assert served["n"] == 1
