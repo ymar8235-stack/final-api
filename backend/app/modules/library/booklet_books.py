@@ -198,11 +198,71 @@ def compose(chapter: dict, *, blob_id: uuid.UUID, student: str, title_ar: str,
         out = pymupdf.open()
         out.insert_pdf(cover, from_page=0, to_page=0)
         out.insert_pdf(shared_doc, from_page=1, to_page=shared_doc.page_count - 1)
+        _declare_what_the_pdf_is(
+            out, chapter_n=chapter_n, tier=tier, title_ar=title_ar,
+            book_title=book_title, page_start=chapter.get("page_start"),
+            page_end=chapter.get("page_end"),
+        )
         data = out.tobytes()
         out.close()
         cover.close()
         shared_doc.close()
     return data
+
+
+def _declare_what_the_pdf_is(doc, *, chapter_n: int, tier: str, title_ar: str,
+                             book_title: str, page_start=None, page_end=None) -> None:
+    """Write the chapter's identity and its numbering into the PDF itself.
+
+    Until now a reader that wanted to know what page it was on had to scrape glyph
+    positions, and glyph positions are the one thing the extractor is inconsistent
+    about: a folio merged into a running title, a digit read backwards. The scraping
+    was not the bug - scraping being the only path was.
+
+    Two things are declared here:
+
+    - **page labels**, so page N states the folio it carries. The value is the
+      booklet's own page number (the cover is 1 and prints no number, the first
+      body page is 2), which is what the ink says.
+    - **the Info dictionary**: the chapter, its tier, its subject and the
+      chapter's range in the book, so «ص ٥٢–٨٧» is a fact in the file instead of a
+      guess from a dense header band.
+
+    The ink stays Arabic-Indic; the label is the same number in decimal. They agree
+    on the value, which is what a reader needs, and the file says which script the
+    ink is in so nothing has to infer that either.
+    """
+    doc.set_metadata({
+        "title": f"{title_ar} — الفصل {chapter_n}",
+        "author": "",
+        "subject": book_title or title_ar,
+        "keywords": f"chapter={chapter_n}; tier={tier}; pages={page_start}-{page_end}",
+        "creator": "Final booklet renderer",
+        "producer": "Final",
+    })
+    labels = [{"startpage": 0, "prefix": "", "style": "", "firstpagenum": 1}]
+    for index in range(1, doc.page_count):
+        labels.append({"startpage": index, "prefix": "", "style": "D", "firstpagenum": index + 1})
+    try:
+        doc.set_page_labels(labels)
+    except Exception:  # a writer that cannot hold labels must not lose the chapter
+        pass
+    # the custom keys, in the Info dictionary, as PDF strings
+    try:
+        # the trailer, not the catalog: set_metadata() has already put an Info
+        # object there, and the catalog may inline it as a dictionary
+        info_xref = doc.xref_get_key(-1, "Info")[1]
+        if info_xref and info_xref != "null" and "R" in info_xref:
+            number = int(info_xref.split()[0])
+            for key, value in (
+                ("FinalChapter", str(chapter_n)),
+                ("FinalTier", tier),
+                ("FinalPages", f"{page_start}-{page_end}"),
+                ("FinalFolio", "arabic-indic, booklet page numbers, cover unnumbered"),
+            ):
+                doc.xref_set_key(number, key, f"({value})")
+    except Exception:
+        pass
 
 
 def digest(data: bytes) -> str:
