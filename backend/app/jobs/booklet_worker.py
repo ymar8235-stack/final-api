@@ -767,7 +767,13 @@ def _build(job_id: uuid.UUID) -> None:
                         for c in (printable.get("chapters") or [])
                     ],
                 }
-            rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
+            rendered = booklet_render.to_pdf_balanced(
+                printable,
+                pdf_path,
+                # the row moves while the render works, so "no progress in
+                # fifteen minutes" keeps meaning what it says
+                on_progress=lambda stage, pct: _progress(job_id, stage=stage, pct=pct),
+            )
             data = open(pdf_path, "rb").read()
     except booklet_render.LayoutOutOfBounds as exc:
         # The chapter passed and the page did not. The store's gate reads the

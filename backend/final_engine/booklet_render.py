@@ -941,7 +941,7 @@ def _rect_violation(page_no: int, rect: tuple, box: tuple, *, what: str, text: s
     }
 
 
-def check_bounds(pdf_path: str) -> list[dict]:
+def check_bounds(pdf_path: str, *, on_page=None) -> list[dict]:
     """Every box on every page, against the content box. Returns the violations.
 
     Measured from the finished page, not from the layout tree, because the tree
@@ -965,7 +965,14 @@ def check_bounds(pdf_path: str) -> list[dict]:
 
     doc = fitz.open(pdf_path)
     violations: list[dict] = []
+    total = doc.page_count
     for index, page in enumerate(doc):
+        if on_page:
+            # A heartbeat per page. Three WeasyPrint passes and this walk can sit
+            # inside one stage for a long time on a small instance while working
+            # perfectly well, and a row that only moves at stage boundaries
+            # cannot tell that from a stall.
+            on_page(index + 1, total)
         box = content_box(index, page.rect.width, page.rect.height)
         # text and images
         for block in page.get_text("blocks"):
@@ -1033,7 +1040,7 @@ def _heading_with_nothing_under_it(page, box: tuple) -> dict | None:
 
 
 def to_pdf_balanced(model, out_pdf: str, *, engine_name: str | None = None, tries: int = 3,
-                    floor: int = 78) -> dict:
+                    floor: int = 78, on_progress=None) -> dict:
     """Render, measure the pages, and re-render with the slack spread out.
 
     The rule this enforces: no page may be mostly empty. When a chapter's content
@@ -1047,6 +1054,8 @@ def to_pdf_balanced(model, out_pdf: str, *, engine_name: str | None = None, trie
     best = {"gap": 0.0, "fills": [], "seconds": 0.0}
     gap = 0.0
     for attempt in range(max(1, tries)):
+        if on_progress:
+            on_progress("render", 85 + attempt)
         seconds = render(html(model, gap=gap), out_pdf)
         fills = measure_fill(out_pdf)
         if not best["fills"] or min(fills) > min(best["fills"]):
@@ -1065,7 +1074,10 @@ def to_pdf_balanced(model, out_pdf: str, *, engine_name: str | None = None, trie
     # edge or a heading over nothing passed every check and shipped. This is the
     # page, measured before the PDF is stored: a booklet is admitted when the
     # chapter passes the gate and the render passes the bounds check.
-    violations = check_bounds(out_pdf)
+    violations = check_bounds(
+        out_pdf,
+        on_page=(lambda n, total: on_progress("rendering", 88)) if on_progress else None,
+    )
     if violations:
         raise LayoutOutOfBounds(violations)
     number_pages(out_pdf)

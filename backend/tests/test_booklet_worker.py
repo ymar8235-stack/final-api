@@ -84,7 +84,7 @@ def _stub_engine(monkeypatch, *, opened, answer=None, raise_exc=None):
     monkeypatch.setattr(llm, "clear_deadline", lambda: None)
     monkeypatch.setattr(llm, "neurons_spent", lambda: 0)
     monkeypatch.setattr(booklet_render, "to_pdf_balanced",
-                        lambda model, path: _write_fake_pdf(path))
+                        lambda model, path, **kw: _write_fake_pdf(path))
     monkeypatch.setattr(worker.storage, "sha256_of", lambda data: "sha")
     monkeypatch.setattr(worker.storage, "save_bytes", lambda data, sha, ext: "key")
     monkeypatch.setattr(worker, "_pdf_pages", lambda data: 3)
