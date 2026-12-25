@@ -78,7 +78,7 @@ def get_subject(db: Session, subject_id: uuid.UUID) -> Subject:
     """By id only. A subject belonging to someone else simply is not there."""
     subject = db.scalar(select(Subject).where(Subject.id == subject_id))
     if subject is None:
-        raise NotFound("subject not found")
+        raise NotFound("المادة دي مش موجودة عندك. اختار مادة من قايمتك.")
     return subject
 
 
