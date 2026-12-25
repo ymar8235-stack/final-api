@@ -29,6 +29,7 @@ from app.jobs.booklet_worker import _session, _segments
 from app.jobs.instance_lock import one_job_at_a_time
 from app.modules.library.models import BookletChapter, BookletFillJob, Document, DocumentBlob
 from final_engine import booklet_agent, booklet_fill, booklet_prompts, booklet_render, booklet_spec
+from final_engine import llm
 
 
 def fill_book(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
@@ -64,6 +65,12 @@ def fill_book(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
 
     def build(n: int) -> dict:
         print(f"[fill] building chapter {n} of {title}", flush=True)
+        # The call log is a ContextVar and nothing ever started it, so every
+        # chapter in the store reported calls=0 and neurons=0 against a minute and
+        # a half of real work: a measurement lying about the number the whole
+        # queue is planned on. It is started here, in the thread that makes the
+        # calls, because that is where the context lives.
+        llm.start_calls()
         model = booklet_agent.build_booklet(
             segments,
             brief=dict(brief),
