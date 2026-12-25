@@ -242,6 +242,11 @@ class JobCancelled(Exception):
 
 
 def _progress(job_id: uuid.UUID, *, stage: str, pct: int) -> None:
+    # Speak on the way in, not only on the way out. A worker that prints nothing
+    # when a write succeeds and a traceback when it fails leaves the log with no
+    # way to tell "the write never happened" from "the write was never tried",
+    # which is what made a two-minute bug look like a six-hour wedge.
+    print(f"booklet job {job_id} progress -> {stage} {pct}%", flush=True)
     try:
         with _session() as session:
             row = session.execute(
@@ -258,10 +263,19 @@ def _progress(job_id: uuid.UUID, *, stage: str, pct: int) -> None:
                 {"stage": stage, "pct": pct, "id": job_id},
             )
             session.commit()
+    except JobCancelled:
+        raise
     except Exception:
         # A progress tick is a courtesy to a spinner. It must never fail a job
-        # that is otherwise working.
+        # that is otherwise working - but it must not leave a poisoned session
+        # behind either: one failed statement aborts the transaction, and every
+        # later statement in it fails with "current transaction is aborted"
+        # whatever the real cause was.
         traceback.print_exc()
+        try:
+            session.rollback()
+        except Exception:
+            pass
 
 
 def _calls_today() -> list[dict]:
@@ -391,6 +405,10 @@ def _touch_now(job_id: uuid.UUID) -> None:
             session.commit()
     except Exception:  # a heartbeat that dies must not cost the build
         traceback.print_exc()
+        try:
+            session.rollback()
+        except Exception:
+            pass
 
 
 def _fail(
