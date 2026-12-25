@@ -376,6 +376,9 @@ def chapter_payload(job: BookletJob, document_id: uuid.UUID) -> dict | None:
     return {
         "document_id": str(document_id),
         "chapter": chapter.get("n"),
+        # the number the student is quizzed on: the questions this chapter will
+        # print, whatever path produced them
+        "question_count": len([q for q in (chapter.get("questions") or []) if isinstance(q, dict)]),
         "title_ar": chapter.get("title_ar"),
         "title_en": chapter.get("title_en") or "",
         "page_start": chapter.get("page_start"),

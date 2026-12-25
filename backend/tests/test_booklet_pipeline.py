@@ -174,18 +174,12 @@ def test_repair_prompt_names_the_fix_not_just_the_failure():
 # The model shape
 
 
-def test_validate_model_rejects_a_chapter_with_no_page():
-    with pytest.raises(booklet_spec.ModelError):
-        booklet_spec.validate_model(
-            {"title_ar": "م", "source": {"pages": 10},
-             "chapters": [{"n": 1, "title_ar": "ف", "sections": [{"title": "ق", "page": 1}]}]}
-        )
-
-
-def test_validate_model_accepts_a_written_chapter():
-    booklet_spec.validate_model(
-        {"title_ar": "م", "source": {"pages": 1008}, "chapters": [written_chapter()]}
-    )
+# `validate_model` lived here and nothing in production called it: a validator in
+# the tree that only tests run is a promise of enforcement nobody keeps, and the
+# next person reads it as one. Its rules are held where they act instead - a
+# section without a page is refused by the verifier and stamped by the writer, and
+# the quiz contract is counted by `booklet_agent.quiz_shape`, because a counter
+# records the truth where a gate can only refuse.
 
 
 # --------------------------------------------------------------------------

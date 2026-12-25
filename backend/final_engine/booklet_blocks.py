@@ -76,7 +76,7 @@ def topic(n: int, title: str, blocks: list[dict]) -> dict:
 
 
 def question(n: int, kind: str, stem: str, *, options: list[str] | None = None,
-             answer: str = "", page=None) -> dict:
+             answer: str = "", page=None, answer_index: int | None = None) -> dict:
     """One question, with the page it came from.
 
     The page is what proves the question belongs to this chapter: a question
@@ -87,7 +87,8 @@ def question(n: int, kind: str, stem: str, *, options: list[str] | None = None,
     if kind not in QUESTION_KINDS:
         raise SchemaError([f"unknown question kind {kind!r}"])
     return {"n": n, "kind": kind, "tag": QUESTION_TAGS[kind], "stem": stem,
-            "options": list(options or []), "answer": answer, "page": page}
+            "options": list(options or []), "answer": answer, "page": page,
+            "answer_index": answer_index}
 
 
 ORDINALS = ("الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع",
@@ -337,6 +338,7 @@ def to_prose_chapter(chapter: dict) -> dict:
             "options": list(q.get("options") or []),
             "a": q.get("answer") or q.get("a") or "",
             "page": q.get("page"),
+            "answer_index": q.get("answer_index"),
         }
         for q in chapter.get("questions") or []
     ]

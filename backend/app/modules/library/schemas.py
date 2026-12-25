@@ -325,6 +325,12 @@ class BookletChapterOut(BaseModel):
     points: list[ChapterPointOut] = []
     definitions: list[ChapterDefinitionOut] = []
     questions: list[ChapterQuestionOut] = []
+    # The practice set, and only that: the number the student is quizzed on. It is
+    # the length of `questions` above, not the book's lifted bank - that bank is
+    # what `questions` may be built from, and `verification.questions` records
+    # which path produced it. Absent means a payload that predates this field, and
+    # the app hides the quiz; zero means a chapter with no questions to quiz on.
+    question_count: int | None = None
     source: ChapterSourceOut
     model: str = ""
 

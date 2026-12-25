@@ -275,47 +275,6 @@ def brief_text(brief: dict) -> str:
 # The booklet model: what the writers must produce
 
 
-class ModelError(ValueError):
-    """The booklet model is malformed. The verifier reports this, the writer fixes it."""
-
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ModelError(message)
-
-
-def validate_model(model: dict) -> dict:
-    """Structural checks only. Grounding is the verifier's job, not this one."""
-    _require(isinstance(model, dict), "booklet model must be an object")
-    for key in ("title_ar", "chapters", "source"):
-        _require(key in model, f"missing {key}")
-    chapters = model["chapters"]
-    _require(isinstance(chapters, list) and chapters, "booklet has no chapters")
-    seen = set()
-    for ch in chapters:
-        n = ch.get("n")
-        _require(isinstance(n, int), "chapter number must be an integer")
-        _require(n not in seen, f"chapter {n} appears twice")
-        seen.add(n)
-        _require(bool(ch.get("title_ar")), f"chapter {n} has no title")
-        _require(isinstance(ch.get("page_start"), int), f"chapter {n} has no start page")
-        _require(ch["page_start"] >= 1, f"chapter {n} starts before page 1")
-        sections = ch.get("sections") or []
-        _require(bool(sections) or bool(ch.get("points")), f"chapter {n} has nothing in it")
-        for s in sections:
-            _require(bool(s.get("title")), f"chapter {n} has a section with no title")
-            _require(isinstance(s.get("page"), int) and s["page"] >= 1,
-                     f"chapter {n}: section «{s.get('title')}» has no page")
-        for q in ch.get("questions") or []:
-            _require(bool(q.get("q")), f"chapter {n} has an empty question")
-            _require(bool(q.get("a")), f"chapter {n}: question «{q.get('q')[:40]}» has no answer")
-            _require(isinstance(q.get("page"), int), f"chapter {n}: question has no page")
-            if q.get("kind") == "mcq":
-                _require(len(q.get("options") or []) >= 2, "an MCQ needs at least two options")
-                _require(q.get("answer_index") is not None, "an MCQ needs answer_index")
-    return model
-
-
 def empty_chapter(n: int, title_ar: str, page_start: int, page_end: int) -> dict:
     return {
         "n": n,

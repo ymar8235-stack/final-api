@@ -1414,19 +1414,70 @@ def book_questions(
             )
             continue
         options = [str(o) for o in (q.get("options") or [])]
+        answer = str(q.get("a") or q.get("answer") or "")
         questions.append(
             {
                 "n": len(questions) + 1,
                 "kind": "mcq" if options else "short",
                 "q": stem,
                 "options": options,
-                "a": str(q.get("a") or q.get("answer") or ""),
+                "a": answer,
                 "page": page,
+                # the app marks a question only with this; without it the paper
+                # drops it and nobody is told
+                "answer_index": _answer_index(options, answer, q.get("answer_index")) if options else None,
             }
         )
         if len(questions) >= want:
             break
     return questions, dropped
+
+
+def _answer_index(options: list[str], answer: str, given=None) -> int | None:
+    """Which option is the answer, when the model did not say.
+
+    The app's practice paper keeps only a question it can mark: kind mcq, four
+    options, an answer_index, a page. Nothing in this engine emitted the index, so
+    every MCQ we produced was dropped by the app without a trace. When the model
+    gives one, keep it; when it does not, the answer text is matched against the
+    options, and a match is a fact rather than a guess. No match means no index,
+    and the question stays printable but unmarkable.
+    """
+    if isinstance(given, int) and 0 <= given < len(options):
+        return given
+    from ingest import arabic as arabic_text
+
+    want = arabic_text.normalize(str(answer or ""))
+    if not want:
+        return None
+    for position, option in enumerate(options):
+        if arabic_text.normalize(str(option or "")) == want:
+            return position
+    return None
+
+
+def quiz_shape(questions: list[dict]) -> dict:
+    """How many questions the app's practice paper will actually keep.
+
+    Its filter is `kind == "mcq"`, exactly four options, an `answer_index` and a
+    `page`, and it drops the rest without a counter. So the row carries both
+    numbers: what we produced and what survives, and a contract that drifts shows
+    up at fill time instead of at a student's screen.
+    """
+    items = [q for q in (questions or []) if isinstance(q, dict)]
+    ready = [
+        q for q in items
+        if q.get("kind") == "mcq"
+        and isinstance(q.get("options"), list)
+        and len(q["options"]) == 4
+        and q.get("answer_index") is not None
+        and q.get("page") is not None
+    ]
+    return {
+        "produced": len(items),
+        "quiz_ready": len(ready),
+        "mcq": sum(1 for q in items if q.get("kind") == "mcq"),
+    }
 
 
 def _questions_from_the_book(
@@ -1699,6 +1750,12 @@ def build_booklet(
         # cover page that says «الفصول: ٠», and a student has to open it to find
         # out there is nothing in it. Fail with a sentence instead.
         raise NothingToShip(dropped)
+    # which path produced each chapter's questions, keyed by chapter number
+    sources = {
+        r.get("chapter"): r.get("questions_source")
+        for r in reports
+        if r.get("questions_source")
+    }
     model = {
         "scope": "chapter" if len(spans) == 1 else "book",
         # the worker renders differently for each writer, and a booklet has to
@@ -1731,17 +1788,19 @@ def build_booklet(
             "blocking": sum(len(r.get("blocking") or []) for r in reports),
             "failures": sum(len(r["failures"]) for r in reports),
             "warnings": sum(len(r.get("warnings") or []) for r in reports),
-            # which path produced each chapter's questions, and how many: a
-            # chapter that reached the store with none is a defect somebody can
-            # see in the row instead of a quiz that silently cannot start
+            # Every shipped chapter, on every path. A diagnostic that is empty on
+            # the common path teaches the next person that the common path has
+            # nothing to say, and then they build against the empty shape.
             "questions": [
                 {
-                    "chapter": r.get("chapter"),
-                    "source": r.get("questions_source"),
-                    "count": r.get("questions_from_book"),
+                    "chapter": c.get("n"),
+                    "source": sources.get(c.get("n")) or "written",
+                    "count": len(c.get("questions") or []),
+                    # the app keeps only these, and drops the rest without a
+                    # counter: both numbers belong in the row
+                    "quiz_ready": quiz_shape(c.get("questions") or [])["quiz_ready"],
                 }
-                for r in reports
-                if r.get("questions_source")
+                for c in chapters
             ],
             "readability_fixed": sum(int(r.get("readability_fixed") or 0) for r in reports),
             "duplicates_removed": sum(int(r.get("duplicates_removed") or 0) for r in reports),
@@ -2011,16 +2070,18 @@ def write_chapter_blocks(
             asked.append((stem, q))
         for i, (stem, q) in enumerate(asked, 1):
             options = [str(o) for o in (q.get("options") or [])]
+            answer = str(q.get("a") or "")
             questions.append(
                 blocks_doc.question(
                     i,
                     "mcq" if options else "short",
                     stem,
                     options=options,
-                    answer=str(q.get("a") or ""),
+                    answer=answer,
                     # the page the model says the answer is on: it is what lets the
                     # range filter below do the job it advertises
                     page=q.get("page"),
+                    answer_index=_answer_index(options, answer, q.get("answer_index")) if options else None,
                 )
             )
 

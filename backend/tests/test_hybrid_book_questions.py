@@ -117,7 +117,9 @@ def test_a_short_lifted_set_falls_back_to_a_generated_set(monkeypatch):
     # quiz either: one fallback call is made on the chapter's own prose
     assert [q["q"] for q in chapter["questions"]] == ["سؤال واحد بس؟"]
     assert model["verification"]["questions"] == [
-        {"chapter": 3, "source": "model", "count": 1}
+        # quiz_ready: the app keeps only mcq questions with four options, an
+        # answer_index and a page, and this one is a short answer
+        {"chapter": 3, "source": "model", "count": 1, "quiz_ready": 0}
     ]
 
 

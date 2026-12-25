@@ -381,3 +381,48 @@ def test_asking_for_a_chapter_the_book_does_not_have_names_the_ones_it_has(monke
     message = str(caught.value)
     assert "مفيش فصل 9" in message
     assert "1" in message and "2" in message
+
+
+def test_the_chapter_payload_carries_the_question_count_the_quiz_gate_reads():
+    """The app's quiz entry point reads one number, and it must be the practice
+    set, not the book's lifted bank.
+
+    `BookChapter.questions` in the app is the lifted bank and is empty on an
+    ordinary chapter, so a gate reading it hid the quiz on every ordinary chapter
+    while the code looked right. `question_count` is the number the student is
+    actually quizzed on: the length of the chapter's own question list, whatever
+    path produced it.
+    """
+    import uuid as _uuid
+
+    from app.modules.library import booklet_service
+
+    document_id = _uuid.uuid4()
+    job = type("Job", (), {})()
+    job.result = {
+        "chapter": {
+            "n": 3, "title_ar": "دور المحاسبة", "page_start": 12, "page_end": 18,
+            "intro": "مقدمة", "plan": {"thesis": "فكرة"},
+            "sections": [{"title": "قسم", "page": 13, "explanation": ["شرح"]}],
+            "points": [], "definitions": [],
+            "questions": [{"q": f"سؤال {i}؟", "a": "جواب", "page": 16, "kind": "short"}
+                          for i in range(1, 8)],
+        }
+    }
+
+    payload = booklet_service.chapter_payload(job, document_id)
+
+    assert payload["question_count"] == 7
+    assert payload["question_count"] == len(payload["questions"])
+
+
+def test_a_chapter_with_no_questions_says_zero_not_absent():
+    import uuid as _uuid
+
+    from app.modules.library import booklet_service
+
+    job = type("Job", (), {})()
+    job.result = {"chapter": {"n": 1, "title_ar": "ف", "page_start": 1, "page_end": 2,
+                              "sections": [], "points": [], "definitions": [], "questions": []}}
+    payload = booklet_service.chapter_payload(job, _uuid.uuid4())
+    assert payload["question_count"] == 0
