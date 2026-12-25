@@ -59,6 +59,11 @@ class DocumentOut(BaseModel):
     language: str
     status: str
     page_count: int | None = None
+    # The row under the file name. The size is the blob's, and the type is derived
+    # here rather than guessed in the app: the server has the mime type, so the
+    # badge is a fact instead of a filename extension the app had to parse.
+    size_bytes: int | None = None
+    file_type: str | None = None
     # The library row has to tell «الفصل جاهز» from «اعمل الفصل» without asking
     # once per book: chapters_ready counts readable chapters, has_booklet says a
     # whole-book PDF exists. A whole-book row with no chapters reads 0 / true,

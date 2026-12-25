@@ -47,6 +47,31 @@ settings = get_settings()
 ALLOWED_KINDS = {"textbook", "lecture_notes", "slides", "past_exam", "handout", "other"}
 
 
+def _file_type(mime_type: str | None) -> str | None:
+    """The badge the library row shows, decided where the mime type is known.
+
+    A student's file name is not stored - the blob is content-addressed - so the
+    app cannot read an extension off it. The server knows the type, so it says it.
+    """
+    if not mime_type:
+        return None
+    lowered = mime_type.lower()
+    for needle, label in (
+        ("pdf", "PDF"),
+        ("presentation", "PPT"),
+        ("powerpoint", "PPT"),
+        ("wordprocessing", "DOC"),
+        ("msword", "DOC"),
+        ("spreadsheet", "XLS"),
+        ("excel", "XLS"),
+        ("image/", "IMG"),
+        ("text/", "TXT"),
+    ):
+        if needle in lowered:
+            return label
+    return "FILE"
+
+
 def _quality_out(blob: DocumentBlob | None) -> QualityOut | None:
     if blob is None or not blob.quality:
         return None
@@ -98,6 +123,8 @@ def _document_out(
         language=document.language,
         status=document.status,
         page_count=blob.page_count if blob else None,
+        size_bytes=blob.byte_size if blob else None,
+        file_type=_file_type(blob.mime_type if blob else None),
         quality=_quality_out(blob),
         job=JobOut.model_validate(job) if job else None,
         created_at=document.created_at,

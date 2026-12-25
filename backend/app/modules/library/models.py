@@ -95,7 +95,7 @@ class Document(Base):
     __table_args__ = (
         UniqueConstraint("student_profile_id", "blob_id", name="uq_documents_owner_blob"),
         CheckConstraint(
-            "kind IN ('textbook','lecture_notes','slides','past_exam','handout','other')",
+            "kind IN ('textbook','lecture_notes','slides','past_exam','handout','curriculum','other')",
             name="ck_documents_kind",
         ),
         CheckConstraint("status IN ('uploaded','processing','ready','failed')", name="ck_documents_status"),
