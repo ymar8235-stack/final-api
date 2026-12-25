@@ -42,6 +42,12 @@ value changed mid-deploy.
   on both, a deploy costs a session nothing but the cold render. If it changes,
   the window is a real defect and this section is wrong.
 
+**Measured on 2026-12-25, the first deploy after the secret was set:** `ec3b6fb`
+(`jwt_key` `3e2da8fd`, started `09:11:48Z`) → `06ab2f5` (started `09:15:56Z`).
+`jwt_key` was `3e2da8fd` on both sides, and **a token minted before the deploy
+returned 200 on eight consecutive calls after it.** A deploy with a stable secret
+costs a session nothing but the cold render. The two-key window does not recur.
+
 `rndr-id` is **per request, not per instance**: six `/health` calls against one
 instance returned six different values. It says nothing about how many instances
 are running, and a conclusion drawn from it will be wrong.
