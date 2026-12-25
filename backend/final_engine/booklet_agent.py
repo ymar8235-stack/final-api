@@ -270,15 +270,6 @@ def write_chapter(
         windows = [(page_start, page_end, text)]
     readings: list[dict] = []
     for ws, we, window_text in windows:
-        # A window read is a model call of up to three minutes, and a windowed
-        # chapter of a long book is several of them: a job can sit inside reading
-        # for six or seven minutes with a working process and a motionless row,
-        # and the stall rule cannot tell that from a wedge. Every stage that can
-        # take minutes needs a beat, and reading was the one nobody thought of
-        # because it happens before the work looks like work. The percentage does
-        # not move: this is a heartbeat, not progress.
-        if on_progress:
-            on_progress("reading", 10)
         readings.append(llm.complete_json(
             prompts.UNDERSTAND_PROMPT.format(
                 book_title=book_title,
@@ -1590,6 +1581,30 @@ def _chapter_extraction_first(
         page_budget=page_budget,
     )
     chapter = built["chapter"]
+    # The chapter the gate and the store read, derived here and nowhere else. The
+    # block writer keeps topics with typed blocks because that is how extraction
+    # and the model divide the work; the prose sections are the same material in
+    # the shape the gate checks and the store keeps, and the plan is those
+    # sections' own names in order. One mapping, called at the point the chapter is
+    # returned, so the two shapes cannot disagree - and so a block chapter is not
+    # refused for having no plan when its plan is simply its sections.
+    from . import booklet_blocks
+
+    prose = booklet_blocks.to_prose_chapter(chapter)
+    chapter["sections"] = prose.get("sections") or []
+    chapter["plan"] = {
+        "thesis": str(chapter.get("thesis") or span.get("title_ar") or ""),
+        "topics": [
+            {
+                "id": f"t{index}",
+                "title": str(section.get("title") or ""),
+                "pages": [int(section.get("page") or span["page"])],
+                "importance": "core",
+            }
+            for index, section in enumerate(chapter["sections"], 1)
+        ],
+        "source": "extraction_first",
+    }
     printed = sum(
         len(b.get("paragraphs") or []) + len(b.get("items") or []) + len(b.get("rows") or [])
         for topic in chapter.get("topics") or []

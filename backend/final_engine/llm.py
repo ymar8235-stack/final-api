@@ -458,6 +458,32 @@ def _chain() -> list[str]:
 # did not write it.
 _USED_MODEL: ContextVar[str] = ContextVar("booklet_used_model", default="")
 
+# A model call is where the minutes go, so the heartbeat belongs here and not in
+# each stage that makes one: a beat per stage is a list somebody has to remember
+# to extend, and the stage nobody remembered (reading, before the work looks like
+# work) is the one that got its job killed. The worker registers a function that
+# touches its row; every call and every attempt through the provider ladder fires
+# it, and a stage that never thought about heartbeats inherits one anyway.
+_HEARTBEAT: ContextVar = ContextVar("llm_heartbeat", default=None)
+
+
+def set_heartbeat(fn) -> None:
+    _HEARTBEAT.set(fn)
+
+
+def clear_heartbeat() -> None:
+    _HEARTBEAT.set(None)
+
+
+def _beat() -> None:
+    fn = _HEARTBEAT.get()
+    if fn is None:
+        return
+    try:
+        fn()
+    except Exception:  # a heartbeat that dies must not cost the call
+        pass
+
 # One record per attempt, per context. The worker stores it with the job, so a
 # failed chapter can be read from the row instead of from a log somebody else
 # has to open. Not a global: two jobs in one worker must not mix their calls.
@@ -1373,6 +1399,7 @@ def complete(
             left = remaining()
             if left is not None and left <= 5:
                 break
+            _beat()
             per_call_cap = entry.timeout_s or timeout
             per_call = per_call_cap if left is None else int(
                 min(per_call_cap, max(10, left))

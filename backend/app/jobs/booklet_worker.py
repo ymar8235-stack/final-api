@@ -351,6 +351,26 @@ def record_plan(
         session.commit()
 
 
+def _touch(job_id: uuid.UUID) -> None:
+    """Say the job is alive without saying anything else.
+
+    The stage and the percentage do not move: a number that jumps while the work
+    has not advanced is its own lie. The timestamp is the signal.
+    """
+    try:
+        with _session() as session:
+            session.execute(
+                text(
+                    "UPDATE booklet_jobs SET updated_at = now() "
+                    "WHERE id = :id AND status = 'running'"
+                ),
+                {"id": job_id},
+            )
+            session.commit()
+    except Exception:  # a heartbeat that dies must not cost the build
+        traceback.print_exc()
+
+
 def _fail(
     job_id: uuid.UUID,
     message: str,
@@ -673,6 +693,9 @@ def _build(job_id: uuid.UUID) -> None:
     _progress(job_id, stage="building", pct=15)
     llm.start_calls()
     llm.start_deadline(deadline)
+    # every model call, and every attempt through the provider ladder, touches
+    # this row: no stage can forget to beat, because the beat is in the transport
+    llm.set_heartbeat(lambda: _touch(job_id))
     started_build = time.time()
     try:
         # No session is open from here to the end of the render. That is the
@@ -727,6 +750,7 @@ def _build(job_id: uuid.UUID) -> None:
         _fail(job_id, MODEL_UNAVAILABLE, f"{exc} | {took}s of {deadline}s")
         return
     finally:
+        llm.clear_heartbeat()
         llm.clear_deadline()
 
     # A rebuild was asked to write, so writing nothing is a failure and not a
