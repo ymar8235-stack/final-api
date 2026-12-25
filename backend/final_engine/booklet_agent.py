@@ -24,8 +24,8 @@ from __future__ import annotations
 import contextvars
 import copy
 import re
-import threading
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
@@ -1170,7 +1170,156 @@ def resolve_chapter_spans(segments: list[dict], *, title_ar: str = "") -> list[d
                 "whole_book": True,
             }
         ]
-    return spans
+    last_page = max((s.get("page") or 0) for s in segments) if segments else None
+    first_page = min((int(s.get("page") or 1) for s in spans), default=1)
+    if spans_impossible(spans, page_count=last_page):
+        # The page numbers disagree with each other, so they are not evidence:
+        # chapter 3 starting before chapter 1 ends means neither was read off a
+        # contents page. The chapter count and titles are what the parse got
+        # right, so the pages are divided from those and nothing is invented.
+        spans = even_spans(spans, first_page=first_page, last_page=last_page or first_page)
+    return as_partition(spans, last_page=last_page)
+
+
+def _start(span: dict) -> int:
+    """A span's first page, whichever name the caller used for it.
+
+    The resolver's own output calls it `page`; a contents-page parse calls it
+    `page_start`. Reading both means a caller can hand either shape in without
+    silently getting zero and a chapter that claims every page of the book.
+    """
+    value = span.get("page")
+    if value is None:
+        value = span.get("page_start")
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _end(span: dict) -> int:
+    value = span.get("page_end")
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def spans_impossible(spans: list[dict], *, page_count: int | None = None) -> bool:
+    """Whether the ranges cannot describe this book at all.
+
+    Two failures and only two: a chapter that starts inside the chapter before it,
+    and a chapter outside the book. Both mean the range was never read off a
+    contents page. **A range that is merely surprising is left alone** - an even
+    division of the body would make every chapter worse than the one that was
+    mistyped, so the arithmetic fallback never fires on suspicion.
+    """
+    if spans_overlap(spans):
+        return True
+    if page_count:
+        for span in spans:
+            if not isinstance(span, dict):
+                continue
+            start, end = _start(span), _end(span) or _start(span)
+            if start < 1 or end > int(page_count) or end < start:
+                return True
+    return False
+
+
+def spans_overlap(spans: list[dict]) -> bool:
+    """Whether two chapters claim the same page, or one starts inside another.
+
+    This is the shape that proves a range was guessed rather than read: chapter 1
+    at 6-29 and chapter 3 at 25-78 overlap by five pages and cannot both be true.
+    """
+    ordered = sorted(
+        (s for s in spans if isinstance(s, dict)),
+        key=lambda s: (_start(s), int(s.get("n") or 0)),
+    )
+    previous_end = 0
+    for span in ordered:
+        start = _start(span)
+        end = _end(span) or start
+        if start <= previous_end:
+            return True
+        previous_end = max(previous_end, end)
+    return False
+
+
+def even_spans(spans: list[dict], *, first_page: int, last_page: int) -> list[dict]:
+    """The same chapters, over pages divided evenly. No model, no guessing.
+
+    When the parsed page numbers contradict each other the honest fallback is not
+    a cleverer parse, it is arithmetic: the chapters keep their numbers and
+    titles, and the book's body is divided between them. A chapter boundary may be
+    a page or two off the book's own, which is a known and visible imprecision -
+    unlike a chapter that claims a page range it cannot have.
+    """
+    ordered = sorted(
+        (s for s in spans if isinstance(s, dict)),
+        key=lambda s: int(s.get("n") or 0),
+    )
+    count = max(1, len(ordered))
+    first = max(1, int(first_page))
+    last = max(first, int(last_page))
+    total = last - first + 1
+    base, extra = divmod(total, count)
+    out: list[dict] = []
+    cursor = first
+    for index, span in enumerate(ordered):
+        size = base + (1 if index < extra else 0)
+        end = cursor + max(1, size) - 1
+        out.append({**span, "page": cursor, "page_end": min(end, last)})
+        cursor = min(end, last) + 1
+    if out:
+        out[-1]["page_end"] = last
+    return out
+
+
+def as_partition(spans: list[dict], *, last_page: int | None = None) -> list[dict]:
+    """Chapters that divide the book, not chapters that each guessed a range.
+
+    A real case, measured: chapter 1 came back as pages 6-29 and chapter 3 as
+    25-78, so chapter 3 began four pages before chapter 1 ended and claimed
+    fifty-four pages where chapter 1 claimed twenty-four. Two spans like that
+    cannot both describe one book, and the overlap is the proof that neither was
+    read off a contents page - each was guessed on its own.
+
+    So the ranges are made to be a partition, in three passes:
+
+      - in page order, a chapter never starts before the one before it ends
+      - a gap between two chapters belongs to the chapter before it: a book has no
+        pages that belong to no chapter
+      - the last chapter ends where the book ends, and every chapter keeps at
+        least one page
+
+    Chapter *numbers* are left alone. They are what the student asked for, and a
+    partition is about pages; renumbering here would rename a chapter under a
+    student who is already reading it.
+    """
+    ordered = sorted(
+        (s for s in spans if isinstance(s, dict)),
+        key=lambda s: (_start(s), int(s.get("n") or 0)),
+    )
+    out: list[dict] = []
+    cursor = 0
+    for span in ordered:
+        start = max(1, _start(span) or 1)
+        end = max(start, _end(span) or start)
+        if out:
+            # never begin inside the chapter before it
+            start = max(start, cursor)
+            end = max(end, start)
+        out.append({**span, "page": start, "page_end": end})
+        cursor = end + 1
+    # a gap belongs to the chapter before it
+    for index in range(len(out) - 1):
+        gap = int(out[index + 1]["page"]) - int(out[index]["page_end"]) - 1
+        if gap > 0:
+            out[index]["page_end"] = int(out[index]["page_end"]) + gap
+    if out and last_page:
+        out[-1]["page_end"] = max(int(out[-1]["page_end"]), int(last_page))
+    return sorted(out, key=lambda s: int(s.get("n") or 0))
 
 
 def question_problem(
@@ -1357,18 +1506,6 @@ def build_booklet(
         # question bank failed verification for «0 سؤالًا بدل 15» and was dropped
         # before the bank was ever attached.
         brief = {**brief, "questions_per_chapter": 0}
-    import time as _time
-
-    def _t(label: str, started: float) -> float:
-        # Elapsed, not a marker. "entering planning" says where it stopped;
-        # "planning 0.3s" against "planning 412s" says whether it is stuck or
-        # merely slow, and those are different fixes. On a tenth of a core, slow
-        # is the likelier of the two.
-        now = _time.time()
-        print(f"[booklet] {label} {now - started:.1f}s", flush=True)
-        return now
-
-    _clock = _time.time()
     # The call log starts here, in the engine, and not only in the caller. It is a
     # ContextVar, so it belongs to the thread that makes the calls; a caller that
     # forgets to start it gets `calls() == []`, and then every chapter's cost reads
@@ -1382,6 +1519,16 @@ def build_booklet(
     # apart.
     llm.start_calls()
 
+    def _t(label: str, started: float) -> float:
+        # Elapsed, not a marker. "entering planning" says where it stopped;
+        # "planning 0.3s" against "planning 412s" says whether it is stuck or
+        # merely slow, and those are different fixes. On a tenth of a core, slow
+        # is the likelier of the two.
+        now = time.time()
+        print(f"[booklet] {label} {now - started:.1f}s", flush=True)
+        return now
+
+    _clock = time.time()
     pages_text = pages_from_segments(segments)
     _clock = _t("pages_from_segments", _clock)
     spans = resolve_chapter_spans(segments, title_ar=title_ar)
@@ -1427,7 +1574,7 @@ def build_booklet(
             continue
         if on_progress:
             on_progress("writing", 10 + int(80 * i / total))
-        _clock = _time.time()
+        _clock = time.time()
         text = chapter_text(pages_text, span["page"], span["page_end"])
         _clock = _t(f"chapter_text chapter {span['n']}", _clock)
         if not text.strip():

@@ -210,3 +210,39 @@ def test_a_fill_without_a_bounds_verdict_stores_nothing():
     assert rows == []
     assert [r["n"] for r in refused] == [1, 2]
     assert refused[0]["verdict"]["reasons"][0]["code"] == "render_missing"
+
+
+def test_a_stored_chapter_on_impossible_pages_is_not_served():
+    """Its prose came from pages that are not this chapter's, so it is not made.
+
+    Only impossibility does this: a range outside the book, or one that collides
+    with another chapter. A boundary that moved by a page is drift, and refilling
+    every chapter for a page of drift would spend a free pool re-making what was
+    already right.
+    """
+    spans = [{"n": 1, "page": 6, "page_end": 29}, {"n": 2, "page": 30, "page_end": 51}]
+    good = _chapter(1, page_start=6, page_end=29)
+    drifted = _chapter(1, page_start=6, page_end=28)          # a page short: fine
+    collides = _chapter(1, page_start=6, page_end=40)          # runs into chapter 2
+    outside = _chapter(1, page_start=6, page_end=200)          # past the book
+
+    assert fill.stored_range_impossible(good, spans=spans, page_count=148) is False
+    assert fill.stored_range_impossible(drifted, spans=spans, page_count=148) is False
+    assert fill.stored_range_impossible(collides, spans=spans, page_count=148) is True
+    assert fill.stored_range_impossible(outside, spans=spans, page_count=148) is True
+    # one page of overlap into the next unit is drift, not a wrong chapter: the
+    # collision test used to call this impossible and cost a fill for a page
+    overlap = _chapter(1, page_start=6, page_end=30)
+    assert fill.stored_range_impossible(overlap, spans=spans, page_count=148) is False
+
+    answer = fill.assembly({1: collides, 2: _chapter(2, page_start=30, page_end=51)},
+                           spans=spans, brief={}, student="", title_ar="مذكرة",
+                           source_pages=148)
+    assert answer["status"] == "waiting"
+    assert answer["stale"] == [1]
+    assert "بيتعمل من جديد" in answer["reason"]
+
+    served = fill.assembly({1: drifted, 2: _chapter(2, page_start=30, page_end=51)},
+                           spans=spans, brief={}, student="", title_ar="مذكرة",
+                           source_pages=148)
+    assert served["status"] == "ready"

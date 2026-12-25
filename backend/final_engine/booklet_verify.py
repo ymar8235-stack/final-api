@@ -52,7 +52,7 @@ MAX_UNDEFINED_TERMS = 4    # technical terms used before the chapter defines the
 # chapter a student can study from; zero questions is not.
 GROUNDING_CODES = frozenset({"page_range", "quote", "number"})
 STRUCTURAL_CODES = frozenset({"empty", "length", "brief"})
-ADVISORY_CODES = frozenset({"readability", "duplicate"})
+ADVISORY_CODES = frozenset({"readability", "duplicate", "citation"})
 SEVERITY = {**{c: "block" for c in GROUNDING_CODES},
             **{c: "fix" for c in STRUCTURAL_CODES},
             **{c: "warn" for c in ADVISORY_CODES}}
@@ -61,6 +61,31 @@ _NON_WORD = re.compile(r"[^\w\u0621-\u064A]+", re.UNICODE)
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 _QUOTE = re.compile(r"«([^»]{4,400})»")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!؟])\s+")
+# A citation written into the prose: «(ص ٧٤)», «ص ٧٤», «(صفحة 74)».
+_PROSE_CITATIONS = re.compile(r"(?:\(\s*)?(?:ص|صفحة)\s*([٠-٩0-9]{1,4})(?:\s*\))?")
+# A citation that points somewhere on purpose: the prose is right and the page is
+# deliberately elsewhere. A real textbook is full of them, and blocking one
+# rejects a chapter for being well written.
+_CROSS_REFERENCE = (
+    "زي ما شرحنا", "زي ما قلنا", "راجع", "كما ورد", "في الفصل السابق",
+    "في الفصل اللي بعده", "في الفصل التالي", "اتكلمنا عنه", "سبق أن درست",
+    "هتلاقي تفاصيل", "شوف",
+)
+# What may sit between a citation and the end of its claim: closing brackets,
+# quotes and commas, then the sentence ends.
+_TAIL_NOISE = " \t\n\u00a0)]}\u00bb\"\u060c,"
+_CLAIM_ENDS = ".!?\u061f\u061b;"
+
+
+def _closes_claim(tail: str) -> bool:
+    """True when the citation ends the claim it belongs to.
+
+    «... بيحددها بالسعر (ص ٧٤).» closes one. «العرض (ص ٧٤) كمية معروضة ...»
+    does not: the sentence carries on, so the page may be pointing at the
+    source of the whole paragraph rather than the quote.
+    """
+    rest = tail.lstrip(_TAIL_NOISE)
+    return not rest or rest[0] in _CLAIM_ENDS
 
 
 def normalize(text: str) -> str:
@@ -121,6 +146,48 @@ def verify_chapter(
     )
     chapter_numbers = numbers_in(chapter_text)
 
+    # 0. a citation written into the prose belongs to this chapter too
+    #
+    # The page fields are checked below, but a chapter's prose also carries its
+    # own citations in the text - «(ص ٧٤)» - and those are what a student follows
+    # back into the book. A citation outside the chapter sends him to a page the
+    # booklet never read: chapter 3 of a real book cites 74 and 76, both inside
+    # 52-87, and a citation at 90 would have passed every check there was.
+    for where, text in _strings(chapter):
+        for match in _PROSE_CITATIONS.finditer(text):
+            page = int(match.group(1).translate(AR_DIGITS))
+            if page < 1 or (source_pages and page > source_pages):
+                # outside the book altogether: no reading of it is a citation
+                fail(
+                    "page_range",
+                    where,
+                    f"النص بيشاور على صفحة {page} وهي بره الكتاب ({source_pages} صفحة)",
+                    "رقم الصفحة لازم يكون من الكتاب",
+                )
+                continue
+            if first_page <= page <= last_page:
+                continue
+            before = text[max(0, match.start() - 40):match.start()]
+            if any(marker in before for marker in _CROSS_REFERENCE):
+                # «زي ما شرحنا في ص ٣٢»: a cross-reference, and it is correct
+                continue
+            if _closes_claim(text[match.end():]):
+                fail(
+                    "page_range",
+                    where,
+                    f"جملة بتقتبس من صفحة {page} وهي بره الفصل ({start}-{end})",
+                    "الاقتباس اللي بيقفل جملة لازم يكون من صفحات الفصل نفسه",
+                )
+            else:
+                # mid-sentence and not a cross-reference: could be either, so it
+                # is a warning a person can read rather than a blocked chapter
+                fail(
+                    "citation",
+                    where,
+                    f"اقتباس من صفحة {page} وهي بره الفصل ({start}-{end}) ومالوش علامة إحالة",
+                    "لو ده اقتباس، خليه من صفحات الفصل؛ ولو إحالة، وضّح بكلمة زي «راجع»",
+                )
+
     # 1. page references exist and belong to this chapter
     for where, text in _walk_pages(chapter):
         if not isinstance(text, int):
@@ -148,7 +215,9 @@ def verify_chapter(
         # construction; its inputs are checked like any other claim
         if ".example." in f".{where}.":
             continue
-        for number in numbers_in(_QUOTE.sub(" ", text)):
+        # a citation is a page, not a figure: «كما ورد في ص ١٢٠» was being read
+        # as a fabricated number 120 and blocking a correct cross-reference
+        for number in numbers_in(_PROSE_CITATIONS.sub(" ", _QUOTE.sub(" ", text))):
             if number in chapter_numbers:
                 continue
             # a number the chapter never mentions may be a page, an ordinal, or

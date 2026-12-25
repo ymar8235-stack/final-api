@@ -320,3 +320,115 @@ def test_a_section_with_one_real_paragraph_is_not_flagged_for_shape():
     )
     report = verify.verify_chapter(chapter, pages_text=PAGES, source_pages=6)
     assert not [f for f in report["warnings"] if "فقرة" in str(f.get("detail"))]
+
+
+def test_a_citation_outside_the_chapter_is_blocking(monkeypatch):
+    """A citation is what a student follows back into the book.
+
+    Chapter 3 of the real book cites 74 and 76, both inside its 52-87. A citation
+    at 90 would have passed every check there was: the page *fields* were checked
+    and the prose citations were not.
+    """
+    from final_engine import booklet_verify as verify
+
+    chapter = _chapter()
+    chapter["sections"][0]["explanation"] = [
+        "العرض كمية معروضة في السوق والبايع بيحددها بالسعر (ص ٩٠)."
+    ]
+    report = verify.verify_chapter(
+        chapter, pages_text={p: "العرض كمية معروضة في السوق والبايع بيحددها بالسعر."
+                             for p in range(3, 8)},
+        source_pages=6,
+    )
+    assert report["ok"] is False
+    assert [f["code"] for f in report["blocking"]] == ["page_range"]
+    assert "90" in report["blocking"][0]["detail"]
+
+
+def test_a_citation_inside_the_chapter_is_not_flagged():
+    from final_engine import booklet_verify as verify
+
+    chapter = _chapter()
+    chapter["sections"][0]["explanation"] = [
+        "العرض كمية معروضة في السوق والبايع بيحددها بالسعر (ص ٤)."
+    ]
+    report = verify.verify_chapter(
+        chapter, pages_text={p: "العرض كمية معروضة في السوق والبايع بيحددها بالسعر."
+                             for p in range(3, 8)},
+        source_pages=6,
+    )
+    assert not [f for f in report["failures"] if f["code"] == "page_range"]
+
+
+# ---------------------------------------------------------------------------
+# a citation that points somewhere on purpose is not a citation that lies
+#
+# The first version of the prose-citation check blocked on any page outside the
+# chapter. A real chapter is full of «زي ما شرحنا في ص ٣٢» and «راجع ص ٩٠», and
+# each of those is correct: the writer is sending the student to a page he will
+# read later. Blocking them rejects a chapter for being well written. So the
+# check splits. A citation that closes a claim must be a page the chapter read;
+# a cross-reference only has to be a page the book has; and anything the prose
+# cannot settle is a warning a person can read, never a dropped chapter.
+
+_BIG_BOOK = {p: "العرض كمية معروضة في السوق والبايع بيحددها بالسعر." for p in range(1, 149)}
+
+
+def _cited(text: str) -> dict:
+    chapter = _chapter()
+    chapter["sections"][0]["explanation"] = [text]
+    return verify.verify_chapter(chapter, pages_text=_BIG_BOOK, source_pages=148)
+
+
+def _citation_failures(report) -> list[dict]:
+    return [f for f in report["failures"] if f["code"] in ("page_range", "citation")]
+
+
+@pytest.mark.parametrize("text", [
+    "زي ما شرحنا في ص ٩٠، العرض كمية معروضة في السوق والبايع بيحددها بالسعر.",
+    "راجع ص ٩٠ للتفاصيل عن العرض والطلب.",
+    "في الفصل السابق ص ٢٠ اتكلمنا عن العرض والطلب بالتفصيل.",
+    "كما ورد في ص ١٢٠، العرض كمية معروضة في السوق والبايع بيحددها بالسعر.",
+])
+def test_a_cross_reference_inside_the_book_is_not_a_failure(text):
+    report = _cited(text)
+    assert _citation_failures(report) == []
+    assert report["ok"] is True
+
+
+def test_a_cross_reference_outside_the_book_still_blocks():
+    """«راجع ص ٩٠٠» in a 148-page book sends the student nowhere."""
+    report = _cited("راجع ص ٩٠٠ للتفاصيل عن العرض والطلب.")
+    assert report["ok"] is False
+    assert [f["code"] for f in report["blocking"]] == ["page_range"]
+
+
+def test_a_three_digit_citation_is_not_read_as_a_figure():
+    """«ص ١٢٠» is a page. The number check read it as a fabricated 120."""
+    report = _cited("كما ورد في ص ١٢٠، العرض كمية معروضة في السوق والبايع بيحددها بالسعر.")
+    assert [f for f in report["failures"] if f["code"] == "number"] == []
+
+
+def test_a_claim_closing_citation_outside_the_chapter_still_blocks():
+    report = _cited("العرض كمية معروضة في السوق والبايع بيحددها بالسعر (ص ٩٠).")
+    assert report["ok"] is False
+    assert [f["code"] for f in report["blocking"]] == ["page_range"]
+    assert "90" in report["blocking"][0]["detail"]
+
+
+def test_an_ambiguous_citation_warns_and_does_not_drop_the_chapter():
+    """Mid-sentence with no «راجع»: could be either, so it is read, not blocked."""
+    report = _cited(
+        "العرض (ص ٩٠) كمية معروضة في السوق والبايع بيحددها بالسعر وده بيفسر الحركة."
+    )
+    assert report["ok"] is True
+    assert report["blocking"] == []
+    cites = [f for f in report["warnings"] if f["code"] == "citation"]
+    assert len(cites) == 1
+    assert "90" in cites[0]["detail"]
+
+
+def test_a_citation_inside_the_chapter_is_still_silent():
+    assert _citation_failures(_cited(
+        "العرض كمية معروضة في السوق والبايع بيحددها بالسعر (ص ٤)."
+    )) == []

@@ -165,6 +165,61 @@ def waiting_reason(missing: list[int], *, tier: str = FILL_TIER) -> str:
     )
 
 
+def stored_range_impossible(chapter: dict, *, spans: list[dict], page_count: int | None) -> bool:
+    """Whether a stored chapter's pages cannot describe the book it is in.
+
+    The test is against the chapter's own span, with one page of slack each way,
+    because the verifier reads a page of context around a chapter and a writer
+    may cite it. Inside that window the prose came from the right pages whatever
+    else is true of it; outside it, the prose was written from pages that are not
+    this chapter's, and a rebuild is the only honest fix.
+
+    **Drift is not impossibility.** A stored chapter at 52-88 against a
+    resolution of 52-87 has read one page too many and is still the right unit;
+    refilling it would spend a chapter of a free pool re-making something that
+    was already correct. A chapter stored at 1-148 in a five-unit book is not
+    drift: it claims the whole book, and every range and citation check on it is
+    decorative.
+
+    A book whose units could not be resolved gives no own span to test against,
+    so the fallback is the two answers that are impossible on their own: a range
+    outside the book, and a range that collides with another unit's.
+    """
+    try:
+        start = int(chapter.get("page_start") or 0)
+        end = int(chapter.get("page_end") or 0)
+    except (TypeError, ValueError):
+        return True
+    if start < 1 or end < start:
+        return True
+    if page_count and end > int(page_count):
+        return True
+    own = int(chapter.get("n") or 0)
+    mine = next(
+        (s for s in (spans or []) if isinstance(s, dict) and int(s.get("n") or 0) == own),
+        None,
+    )
+    if mine is not None:
+        try:
+            own_start = int(mine.get("page") or mine.get("page_start") or 0)
+            own_end = int(mine.get("page_end") or own_start)
+        except (TypeError, ValueError):
+            own_start = own_end = 0
+        if own_start >= 1 and own_end >= own_start:
+            return start < own_start - 1 or end > own_end + 1
+    for span in spans or []:
+        if not isinstance(span, dict) or int(span.get("n") or 0) == own:
+            continue
+        try:
+            other_start = int(span.get("page") or span.get("page_start") or 0)
+            other_end = int(span.get("page_end") or other_start)
+        except (TypeError, ValueError):
+            continue
+        if start <= other_end and other_start <= end:
+            return True
+    return False
+
+
 def assembly(
     stored: dict[int, dict],
     *,
@@ -184,12 +239,28 @@ def assembly(
     queue position, because a student reads it and never learns what is missing.
     """
     wanted = [int(s.get("n") or 0) for s in spans if int(s.get("n") or 0) >= 1]
-    missing = [n for n in wanted if n not in {int(k) for k in stored}]
+    have = {int(k) for k in stored}
+    # A stored chapter whose pages cannot be this book's is not a chapter we can
+    # serve: its prose came from the wrong pages. It is treated as not made yet,
+    # which is the truth, and the fill will make it again.
+    stale = [
+        n for n in wanted
+        if n in have and stored_range_impossible(
+            stored[n], spans=spans, page_count=source_pages
+        )
+    ]
+    missing = [n for n in wanted if n not in have] + stale
     if missing:
+        reason = waiting_reason(missing, tier=spec.tier_of(brief))
+        if stale:
+            reason = (
+                "فصل اتعمل على صفحات مش بتاعته، وبيتعمل من جديد. " + reason
+            )
         return {
             "status": "waiting",
-            "missing": missing,
-            "reason": waiting_reason(missing, tier=spec.tier_of(brief)),
+            "missing": sorted(missing),
+            "stale": stale,
+            "reason": reason,
         }
     model = store.assemble(
         [stored[n] for n in wanted],

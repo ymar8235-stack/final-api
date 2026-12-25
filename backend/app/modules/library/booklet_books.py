@@ -54,6 +54,52 @@ class ChapterNotStored(LookupError):
         super().__init__(f"chapter {chapter_n} at tier {tier} has not been written yet")
 
 
+class ChapterOnWrongPages(ChapterNotStored):
+    """The row is there, but it was written from pages that are not this chapter's.
+
+    A subclass on purpose: every caller that treats "not stored" as "the student
+    gets the waiting sentence" keeps working, and the callers that can say the
+    truer sentence say it instead.
+    """
+
+    sentence = "فصل اتعمل على صفحات مش بتاعته، وبيتعمله من جديد."
+
+    def __init__(self, chapter_n: int, tier: str):
+        super().__init__(chapter_n, tier)
+        self.args = (self.sentence,)
+
+
+def _on_wrong_pages(db: Session, blob_id: uuid.UUID, chapter: dict) -> bool:
+    """Whether a stored chapter's span cannot describe this book.
+
+    `stored()` is the door the serve route walks through, so the judgement is made
+    here and not in the route: a row can be `done` and still come from the wrong
+    pages - the chapter-1 export that carried 1-148 as its span in a five-unit
+    book passes every check the route made before this one - and the route would
+    have rendered it for a student.
+
+    One query over the book's segments per stored chapter, small beside rendering
+    the PDF. It fails open: if the segments cannot be read, the chapter is served
+    as it was before, because taking a working booklet away from a student over a
+    check that could not run is worse than the defect this catches.
+    """
+    from app.jobs.booklet_worker import _segments
+    from app.modules.library.models import DocumentBlob
+    from final_engine import booklet_agent, booklet_fill
+
+    try:
+        segments = _segments(db, blob_id)
+        if not segments:
+            return False
+        spans = booklet_agent.resolve_chapter_spans(segments, title_ar="")
+        blob = db.get(DocumentBlob, blob_id)
+    except Exception:
+        return False
+    return booklet_fill.stored_range_impossible(
+        chapter, spans=spans, page_count=(blob.page_count if blob else None)
+    )
+
+
 def stored(db: Session, blob_id: uuid.UUID, chapter_n: int, tier: str) -> dict:
     """The stored chapter for the current prompts, or raise ChapterNotStored.
 
@@ -76,7 +122,12 @@ def stored(db: Session, blob_id: uuid.UUID, chapter_n: int, tier: str) -> dict:
     ).first()
     if row is None or not row.chapter:
         raise ChapterNotStored(chapter_n, tier)
-    return dict(row.chapter)
+    chapter = dict(row.chapter)
+    if _on_wrong_pages(db, blob_id, chapter):
+        # The row stays where it is. A row that is deleted and then fails to
+        # rebuild leaves a student with a 404 where a chapter used to be.
+        raise ChapterOnWrongPages(chapter_n, tier)
+    return chapter
 
 
 def _prompt_version() -> str:

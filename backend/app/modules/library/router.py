@@ -479,6 +479,11 @@ def download_stored_chapter(
         raise ValidationFailed(f"المستوى لازم يكون واحد من: {', '.join(booklet_spec.QUALITY_TIERS)}.")
     try:
         chapter = booklet_books.stored(db, blob_id, chapter_n, tier)
+    except booklet_books.ChapterOnWrongPages as exc:
+        # The row exists and is not this book's to serve. The sentence is the one
+        # the fill job writes, so the route and the app never tell the student two
+        # different stories about the same chapter.
+        raise Conflict(exc.sentence) from exc
     except booklet_books.ChapterNotStored as exc:
         raise NotFound(
             f"الفصل {chapter_n} من المستوى «{tier}» لسه ما اتكتبش. جرّب تطلب مذكرة الفصل، "

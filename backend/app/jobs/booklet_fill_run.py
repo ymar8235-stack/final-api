@@ -45,22 +45,38 @@ def fill_book(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
         segments = _segments(session, blob.id)
         if not segments:
             return {"error": "the book has no text"}
-        stored = [
-            int(n)
-            for n in session.scalars(
-                select(BookletChapter.chapter_n).where(
-                    BookletChapter.blob_id == blob.id,
-                    BookletChapter.quality_tier == tier,
-                    BookletChapter.prompt_version == booklet_prompts.PROMPT_VERSION,
-                    BookletChapter.status == "done",
-                )
+        rows = session.scalars(
+            select(BookletChapter).where(
+                BookletChapter.blob_id == blob.id,
+                BookletChapter.quality_tier == tier,
+                BookletChapter.prompt_version == booklet_prompts.PROMPT_VERSION,
+                BookletChapter.status == "done",
             )
-        ]
+        ).all()
+        # The payloads and not only the numbers. This query is a second door into
+        # the store - `booklet_books.stored()` is the one the serve route uses -
+        # and a row can be done and still be written from pages that are not this
+        # chapter's. Reading chapter_n alone is how a chapter built on the whole
+        # book counted as done for unit 3 and was never rebuilt.
+        stored_rows = {int(row.chapter_n): dict(row.chapter or {}) for row in rows}
+        stored = sorted(stored_rows)
         title = document.title or "مذكرة"
         pages = blob.page_count or 0
         blob_id = blob.id
 
     spans = booklet_agent.resolve_chapter_spans(segments, title_ar=title)
+    # A row whose pages cannot be this book's is not a chapter the store has. The
+    # row stays in the table - deleting it would turn a wrong page into a 404 if
+    # the rebuild never happens - it just stops counting as done, so the fill
+    # writes it again and the new row replaces it under the same key.
+    stale = _chapters_on_wrong_pages(stored_rows, spans=spans, page_count=pages)
+    if stale:
+        print(
+            f"[fill] {len(stale)} stored chapter(s) sit on pages that are not theirs "
+            f"and will be written again: {stale}",
+            flush=True,
+        )
+        stored = [n for n in stored if n not in stale]
     brief = booklet_spec.normalize({})
 
     def build(n: int) -> dict:
@@ -127,7 +143,33 @@ def fill_book(document_id: uuid.UUID, *, tier: str = booklet_fill.FILL_TIER,
         spans=spans, stored=stored, build=build, save=save, tier=tier,
         max_chapters=max_chapters, on_beat=beat,
     )
-    return {**result, "blob_id": str(blob_id), "chapters_in_book": len(spans)}
+    return {
+        **result,
+        "blob_id": str(blob_id),
+        "chapters_in_book": len(spans),
+        # named in the record: a fill that rewrites a chapter for this reason is
+        # not a fill that found work missing, it is a fill repairing the store
+        "rebuilt_wrong_pages": stale,
+    }
+
+
+def _chapters_on_wrong_pages(
+    stored: dict[int, dict], *, spans: list[dict], page_count: int
+) -> list[int]:
+    """Stored chapters whose page range cannot describe the book they are in.
+
+    `stored` is chapter number to the row's chapter payload. The judgement is
+    `booklet_fill.stored_range_impossible`, the same one the serve route makes in
+    `booklet_books.stored()`, so the fill and the serve can never disagree about
+    which chapters are the store's.
+    """
+    return sorted(
+        n
+        for n, chapter in stored.items()
+        if booklet_fill.stored_range_impossible(
+            chapter, spans=spans, page_count=page_count
+        )
+    )
 
 
 # A fill is claimed before its thread starts and touched between chapters, so a
