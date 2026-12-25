@@ -316,3 +316,29 @@ Tests that need neither a database nor a model:
 ```
 pytest tests/test_booklet_pipeline.py
 ```
+
+## The folio is the ink, not the label
+
+Two different questions were being answered by one field:
+
+- **Where am I in this file?** A page label answers that, and a declared label is
+  better than scraping glyph positions.
+- **What does this page say at the bottom?** Only the ink answers that.
+
+The booklet prints Arabic-Indic folios (`number_pages` stamps them). Decimal page
+labels were added for the reader's bar, and they made the app print the same
+number twice in two scripts — «صفحة 3 من 7» beside «المطبوع: 3» — because the app
+prints the label, not the page. **The improvement introduced the defect.**
+
+PDF has no Arabic-Indic numbering style, so the only faithful label is a UTF-16BE
+text string, and the readers we can test return it undecoded (`<FEFF0662>` rather
+than «٢»). Mojibake on every page is worse than the repetition, so **the composed
+PDF declares no labels at all**: the folio is the ink, and the Info dictionary
+carries the chapter, tier and page range.
+
+**The folio script is a property of the document, not of the reader.** The app
+must never rewrite what the page says; the generator must print it right.
+
+And when checking a rendered digit: «٢» in Cairo is a top bar with a descending
+stroke, which at 400dpi looks like a broken corner. **Read Arabic numerals from
+the text layer or a neighbour, never by eye.**
