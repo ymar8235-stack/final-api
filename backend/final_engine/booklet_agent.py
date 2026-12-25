@@ -396,6 +396,11 @@ def write_chapter(
     for topic, _exc in failed:
         try:
             keep(write_one(topic), 0)
+        except llm.LLMBudgetExhausted:
+            # The pool is dry. Swallowing it here produced a chapter with missing
+            # sections that still reported «done»: the caller has to see the
+            # reason and park the job, not ship half a chapter.
+            raise
         except Exception:
             pass
 

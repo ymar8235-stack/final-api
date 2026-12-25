@@ -509,9 +509,17 @@ def _column_panes(items: list[str], per_page: int) -> str:
     out = []
     for pane in panes:
         split = (len(pane) + 1) // 2
-        right = "".join(f"<td>{c}</td>" for c in pane[:split])
-        left = "".join(f"<td>{c}</td>" for c in pane[split:]) or '<td class="col-empty"></td>'
-        out.append(f'<div class="pane"><table class="cols2"><tbody><tr>{right}{left}</tr></tbody></table></div>')
+        # One cell per COLUMN, not one cell per item. A `<td>` per item made a
+        # three-item pane a three-cell row of 50% cells - 150% of the content
+        # width - and the third definitions card printed past the left margin,
+        # clipped. Measured on the rendered page: three 255pt boxes starting at
+        # 42.5, 31.2 and -223.9. The items live inside their column's cell now.
+        right = "".join(f'<div class="cellitem">{c}</div>' for c in pane[:split])
+        left = "".join(f'<div class="cellitem">{c}</div>' for c in pane[split:]) or '<div class="col-empty"></div>'
+        out.append(
+            f'<div class="pane"><table class="cols2"><tbody><tr>'
+            f'<td>{right}</td><td>{left}</td></tr></tbody></table></div>'
+        )
     return "".join(out)
 
 
@@ -829,6 +837,191 @@ def measure_fill(pdf_path: str) -> list[int]:
     return fills
 
 
+# ---- the page bounds gate -------------------------------------------------
+# The admission gate in the booklet store checks the chapter: topics taught,
+# questions, no fragments. It cannot see the page, and every visual defect found
+# by reading a rendered booklet tonight was invisible to it - a definitions card
+# clipped off the left margin, a table past the right edge, a heading sitting
+# over nothing. Those are the defects that get cached and served to every student
+# of a book, so the renderer answers for them itself.
+
+MM = 72.0 / 25.4  # points per millimetre
+
+# The content box, from the stylesheet above: `@page main { margin: 16mm 15mm
+# 18mm 15mm }` - top, right, bottom, left. One source, read here so a change to
+# the margins cannot leave the gate measuring the old ones.
+MARGIN_TOP_MM, MARGIN_RIGHT_MM, MARGIN_BOTTOM_MM, MARGIN_LEFT_MM = 16.0, 15.0, 18.0, 15.0
+
+# A glyph box may hang this far past its line box without being a defect: Arabic
+# descenders and kashida tails do, and a gate that cries wolf gets switched off.
+BOUNDS_TOLERANCE_PT = 2.0
+
+
+def render_verdict(violations: list[dict]) -> dict:
+    """The render half of the admission decision, in the shape `admit` reads.
+
+    `{"ok": bool, "problems": [...]}` where each problem names the box and the
+    page: at three in the morning the string is what a person reads, so it says
+    «صفحة 4: تعريفات خارج الهامش (left)» and not «render failed».
+    """
+    problems = []
+    for v in violations:
+        problems.append(
+            "صفحة {}: {} خارج الهامش ({}) {}".format(
+                v.get("page", "?"), v.get("box", "box"), v.get("side", "?"), v.get("rect", "")
+            )
+            + (f" — {v['text']}" if v.get("text") else "")
+        )
+    return {"ok": not violations, "problems": problems}
+
+
+class LayoutOutOfBounds(RuntimeError):
+    """A rendered page has content outside its content box.
+
+    Carries `violations`, each one a dict with the page, the box and which side
+    of the margin it broke, so the failure names the page instead of saying the
+    booklet "looks wrong".
+    """
+
+    def __init__(self, violations: list[dict]):
+        self.violations = violations
+        self.verdict = render_verdict(violations)
+        first = violations[0] if violations else {}
+        super().__init__(
+            "صفحة {} فيها محتوى خارج الهامش ({})".format(
+                first.get("page", "?"), first.get("detail") or first.get("side", "")
+            )
+        )
+
+
+def content_box(page_index: int, width: float, height: float) -> tuple[float, float, float, float]:
+    """The rectangle content is allowed to occupy on this page, in points.
+
+    The first page of a one-chapter booklet is the cover and the cover page is
+    deliberately full-bleed: its navy band reaches the paper edge. So page one is
+    the paper, and every page after it is the margin box the stylesheet defines.
+    """
+    if page_index == 0:
+        return (0.0, 0.0, width, height)
+    return (
+        MARGIN_LEFT_MM * MM,
+        MARGIN_TOP_MM * MM,
+        width - MARGIN_RIGHT_MM * MM,
+        height - MARGIN_BOTTOM_MM * MM,
+    )
+
+
+def _rect_violation(page_no: int, rect: tuple, box: tuple, *, what: str, text: str = "") -> dict | None:
+    x0, y0, x1, y1 = rect
+    cx0, cy0, cx1, cy1 = box
+    tol = BOUNDS_TOLERANCE_PT
+    sides = []
+    if x0 < cx0 - tol:
+        sides.append("left")
+    if x1 > cx1 + tol:
+        sides.append("right")
+    if y0 < cy0 - tol:
+        sides.append("top")
+    if y1 > cy1 + tol:
+        # the running footer lives in the bottom margin by design; a block that
+        # starts inside the margin and ends inside it is the footer, not a defect.
+        # A block that straddles the boundary is content printed over the footer.
+        if y0 < cy1 - tol:
+            sides.append("bottom")
+    if not sides:
+        return None
+    return {
+        "page": page_no,
+        "box": what,
+        "side": ",".join(sides),
+        "rect": [round(v, 1) for v in rect],
+        "content_box": [round(v, 1) for v in box],
+        "detail": f"{what} {','.join(sides)} {[round(v, 1) for v in rect]}",
+        "text": (text or "").strip()[:60],
+    }
+
+
+def check_bounds(pdf_path: str) -> list[dict]:
+    """Every box on every page, against the content box. Returns the violations.
+
+    Measured from the finished page, not from the layout tree, because the tree
+    belongs to one engine and the product renders with two. What a student sees
+    is the page, so the page is what is measured.
+    """
+    try:
+        import pymupdf as fitz
+    except ImportError:  # pragma: no cover
+        import fitz  # type: ignore
+
+    doc = fitz.open(pdf_path)
+    violations: list[dict] = []
+    for index, page in enumerate(doc):
+        box = content_box(index, page.rect.width, page.rect.height)
+        # text and images
+        for block in page.get_text("blocks"):
+            x0, y0, x1, y1, text = block[0], block[1], block[2], block[3], block[4]
+            found = _rect_violation(
+                index + 1, (x0, y0, x1, y1), box,
+                what="text" if block[6] == 0 else "image", text=text,
+            )
+            if found:
+                violations.append(found)
+        # rules, card backgrounds, table borders: anything the page draws
+        for drawing in page.get_drawings():
+            rect = drawing.get("rect")
+            if rect is None:
+                continue
+            found = _rect_violation(
+                index + 1, (rect.x0, rect.y0, rect.x1, rect.y1), box, what="drawing",
+            )
+            if found:
+                violations.append(found)
+        heading = _heading_with_nothing_under_it(page, box)
+        if heading:
+            violations.append(heading)
+    return violations
+
+
+def _heading_with_nothing_under_it(page, box: tuple) -> dict | None:
+    """A heading printed as the last thing on the page has no chapter under it.
+
+    `break-after: avoid` is honoured by one engine and not the other, and the
+    result is a heading sitting over nothing at the foot of a page. Read from the
+    spans: the last text block, if it is set larger than the body text and sits
+    in the bottom quarter of the content area, is that heading.
+    """
+    try:
+        data = page.get_text("dict")
+    except Exception:  # pragma: no cover - a page with no text layer
+        return None
+    blocks = [b for b in data.get("blocks", []) if b.get("lines")]
+    if not blocks:
+        return None
+    sizes = [s.get("size", 0) for b in blocks for line in b["lines"] for s in line["spans"]]
+    if not sizes:
+        return None
+    sizes.sort()
+    body_size = sizes[len(sizes) // 2]
+    last = max(blocks, key=lambda b: b["bbox"][3])
+    biggest = max((s.get("size", 0) for line in last["lines"] for s in line["spans"]), default=0)
+    if biggest < body_size * 1.25:
+        return None
+    cx0, cy0, cx1, cy1 = box
+    foot_line = cy1 - 0.25 * (cy1 - cy0)
+    if last["bbox"][3] < foot_line:
+        return None
+    text = "".join(s.get("text", "") for line in last["lines"] for s in line["spans"])
+    return {
+        "page": page.number + 1,
+        "box": "heading",
+        "side": "bottom",
+        "rect": [round(v, 1) for v in last["bbox"]],
+        "content_box": [round(v, 1) for v in box],
+        "detail": f"heading over nothing at the foot of page {page.number + 1}",
+        "text": text.strip()[:60],
+    }
+
+
 def to_pdf_balanced(model, out_pdf: str, *, engine_name: str | None = None, tries: int = 3,
                     floor: int = 78) -> dict:
     """Render, measure the pages, and re-render with the slack spread out.
@@ -857,8 +1050,17 @@ def to_pdf_balanced(model, out_pdf: str, *, engine_name: str | None = None, trie
         gap = round(min(10.0, gap + max(1.5, slack_mm / 2)), 1)
     if best["gap"] != gap:
         best["seconds"] = render(html(model, gap=best["gap"]), out_pdf)
+    # The second half of the admission decision. The store's gate reads the
+    # chapter and cannot see the page, so a clipped card, a table past the right
+    # edge or a heading over nothing passed every check and shipped. This is the
+    # page, measured before the PDF is stored: a booklet is admitted when the
+    # chapter passes the gate and the render passes the bounds check.
+    violations = check_bounds(out_pdf)
+    if violations:
+        raise LayoutOutOfBounds(violations)
     number_pages(out_pdf)
     return {"engine": name, "gap_mm": best["gap"], "fills": measure_fill(out_pdf),
+            "bounds": render_verdict([]),
             "seconds": round(best["seconds"], 1)}
 
 

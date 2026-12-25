@@ -77,10 +77,19 @@ NO_MODEL = (
     "توليد المذكرة محتاج موديل ذكاء اصطناعي، ولسه مش متظبط على السيرفر. "
     "المشكلة عندنا مش عندك."
 )
+BOUNDS_FAILED = (
+    "المذكرة اتكتبت، بس الصفحات طلعت مش مظبوطة (محتوى خارج الهامش)، فمش "
+    "هنسلّمها كده. جرّب تاني، ولو كررت نفس المشكلة قول لنا."
+)
 
 
 STALE = (
     "المذكرة اتوقفت في النص (السيرفر اتقفل وهو شغال). تقدر تطلبها تاني."
+)
+
+# Said to a student whose job stopped moving without an error of its own.
+STALLED = (
+    "المذكرة وقفت في النص من غير ما تخلص. اتلغت، وتقدر تطلبها تاني."
 )
 
 
@@ -162,6 +171,8 @@ def claim() -> BookletJob | None:
                 "progress_pct = 5, attempts = attempts + 1, claimed_at = now(), "
                 "updated_at = now() "
                 "WHERE id = (SELECT id FROM booklet_jobs WHERE status = 'queued' "
+                "  AND (result->>'not_before' IS NULL "
+                "       OR (result->>'not_before')::timestamptz <= now()) "
                 "  ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
                 "RETURNING id"
             )
@@ -372,6 +383,58 @@ def _fail(
             },
         )
         session.commit()
+
+
+def _park(job_id: uuid.UUID, exc: BaseException) -> None:
+    """Wait for the pool instead of failing, and say why.
+
+    A dry pool is not the student's fault and it is not the end of the work: the
+    chapters already written are checkpointed. The job goes back to the queue with
+    `not_before` set to the moment the soonest bucket returns, and
+    `waiting_reason` so the app can tell the student the truth rather than leaving
+    a spinner. After MAX_WAITS the job fails: a job that has waited five times
+    against a pool that never has room is stuck, not waiting.
+    """
+    import json as _json
+
+    from datetime import datetime, timezone
+
+    reset = getattr(exc, "reset_at", None)
+    not_before = (reset or datetime.now(timezone.utc)).isoformat()
+    with _session() as session:
+        row = session.execute(
+            text("SELECT COALESCE((result->>'waits')::int, 0) FROM booklet_jobs WHERE id = :id"),
+            {"id": job_id},
+        ).first()
+        waits = int(row[0] or 0) if row else 0
+        if waits >= MAX_WAITS:
+            session.close()
+            _fail(job_id, str(exc), f"gave up after {waits} waits for the pool")
+            return
+        session.execute(
+            text(
+                "UPDATE booklet_jobs SET status = 'queued', stage = 'waiting', "
+                "progress_pct = 0, error = :msg, claimed_at = NULL, updated_at = now(), "
+                "result = COALESCE(result, '{}'::jsonb) || CAST(:result AS jsonb) "
+                "WHERE id = :id"
+            ),
+            {
+                "msg": str(exc),
+                "result": _json.dumps(
+                    {
+                        "waits": waits + 1,
+                        "not_before": not_before,
+                        "waiting_reason": str(exc),
+                    }
+                ),
+                "id": job_id,
+            },
+        )
+        session.commit()
+    print(f"booklet job {job_id} parked until {not_before} (wait {waits + 1})", flush=True)
+
+
+MAX_WAITS = 5
 
 
 def _requeue(job_id: uuid.UUID) -> None:
@@ -639,9 +702,11 @@ def _build(job_id: uuid.UUID) -> None:
         )
         return
     except llm.LLMBudgetExhausted as exc:
-        # The free allowance for today is gone. The student gets a sentence
-        # about tomorrow, not a stack trace about quota.
-        _fail(job_id, str(exc), "daily neuron budget spent")
+        # The pool is dry. The work already done is kept, and the resume path is
+        # proven, so failing the student's request throws away something we can
+        # finish: park it instead, with the moment the pool comes back, and cap
+        # the waits so a job that will never run again stops waiting.
+        _park(job_id, exc)
         return
     except llm.LLMError as exc:
         # Every model in the chain failed, or the deadline ran out. The student
@@ -694,6 +759,19 @@ def _build(job_id: uuid.UUID) -> None:
                 }
             rendered = booklet_render.to_pdf_balanced(printable, pdf_path)
             data = open(pdf_path, "rb").read()
+    except booklet_render.LayoutOutOfBounds as exc:
+        # The chapter passed and the page did not. The store's gate reads the
+        # chapter and cannot see a clipped card or a table past the margin, so
+        # this is the half that can: a booklet that renders out of bounds is not
+        # stored, not cached, and not served to the next student of this book.
+        # The chapters are checkpointed, so a retry resumes rather than re-buys.
+        _fail(
+            job_id,
+            BOUNDS_FAILED,
+            _detail_json({"render": exc.verdict, "bounds": exc.violations[:20]}),
+            code="bounds",
+        )
+        return
     except RuntimeError as exc:
         if "no Chrome" in str(exc) or "weasyprint is not installed" in str(exc):
             _fail(job_id, NO_ENGINE, str(exc))
@@ -727,6 +805,10 @@ def _finish(plan: _Plan, model: dict, data: bytes, sha: str, key: str,
         "totals": model.get("totals"),
         "verification": model.get("verification"),
         "render_engine": rendered.get("engine"),
+        # both halves of the admission decision, on the row: the chapter passed
+        # its gate (a booklet with nothing in it never reaches here) and the
+        # render passed its bounds check, or this row would not say done
+        "bounds": rendered.get("bounds"),
         "page_fills": rendered.get("fills"),
         "gap_mm": rendered.get("gap_mm"),
         "models": sorted({c.get("model") for c in chapters if c.get("model")}),
@@ -881,6 +963,56 @@ def _pdf_pages(data: bytes) -> int:
     return pymupdf.open(stream=data, filetype="pdf").page_count
 
 
+# A job whose progress row has not moved in this long is wedged, not working.
+# Tonight a whole-book job sat at 42% for three hours and every status read said
+# `running`: the most expensive kind of wrong answer, because it looks like work
+# and it blocks the worker. The build deadline is 20 minutes, so 15 minutes of
+# silence is already past it.
+STALL_SECONDS = 900
+
+
+def fail_stalled(*, seconds: int | None = None) -> int:
+    """Fail jobs whose row has not advanced. Returns how many were failed."""
+    limit = STALL_SECONDS if seconds is None else seconds
+    with _session() as session:
+        rows = session.execute(
+            text(
+                "UPDATE booklet_jobs SET status = 'failed', stage = 'failed', "
+                "error = :msg, updated_at = now() "
+                "WHERE status = 'running' "
+                "AND updated_at < now() - CAST(:secs || ' seconds' AS interval) "
+                "RETURNING id"
+            ),
+            {"msg": STALLED, "secs": int(limit)},
+        ).all()
+        session.commit()
+    for row in rows:
+        print(f"booklet job {row[0]} failed: no progress for {limit}s", flush=True)
+    return len(rows)
+
+
+def start_watchdog(interval_seconds: int = 60) -> "threading.Thread":
+    """Fail stalled jobs from a thread that cannot itself be the stalled one.
+
+    The reaper runs at the top of the worker loop, so a job that wedges the worker
+    also wedges the thing that would have noticed it. This is a second thread for
+    exactly that reason.
+    """
+    import threading
+
+    def _loop() -> None:
+        while True:
+            try:
+                fail_stalled()
+            except Exception:  # a watchdog that dies is not a watchdog
+                traceback.print_exc()
+            time.sleep(interval_seconds)
+
+    thread = threading.Thread(target=_loop, name="booklet-watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
 def start_inline_worker(poll_seconds: int = POLL_SECONDS) -> "threading.Thread":
     """Drain the booklet queue inside the web process.
 
@@ -923,6 +1055,7 @@ def start_inline_worker(poll_seconds: int = POLL_SECONDS) -> "threading.Thread":
 
     thread = threading.Thread(target=_loop, name="booklet-worker", daemon=True)
     thread.start()
+    start_watchdog()
     return thread
 
 
