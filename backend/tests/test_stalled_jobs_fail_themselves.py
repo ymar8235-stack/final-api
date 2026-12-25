@@ -67,7 +67,9 @@ def test_a_job_with_no_progress_for_fifteen_minutes_fails_with_a_reason(client, 
     fresh = _job(db, document_id, profile_id, chapter_n=2, age_minutes=2)
     db.commit()
 
-    assert booklet_worker.fail_stalled() == 1
+    # the rule is asked for explicitly: the watchdog ships switched off while the
+    # progress write is being fixed, and this test is about the rule, not the switch
+    assert booklet_worker.fail_stalled(seconds=900) == 1
 
     status, error = db.execute(
         text("SELECT status, error FROM booklet_jobs WHERE id = :i"), {"i": stale}

@@ -186,7 +186,7 @@ def claim() -> BookletJob | None:
                 "  ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
                 "RETURNING id"
             ),
-            {"stall": int(STALL_SECONDS)},
+            {"stall": int(CLAIM_GUARD_SECONDS)},
         ).first()
         session.commit()
         if row is None:
@@ -1059,12 +1059,24 @@ def _pdf_pages(data: bytes) -> int:
 # `running`: the most expensive kind of wrong answer, because it looks like work
 # and it blocks the worker. The build deadline is 20 minutes, so 15 minutes of
 # silence is already past it.
-STALL_SECONDS = 900
+# TEMPORARY, 2026-12-25: off, because the progress write cannot currently show
+# that a job is alive and the watchdog has therefore killed three jobs tonight
+# that were making model calls. It is not a bad rule; it is a rule applied to a
+# row that cannot answer it. Set FINAL_BOOKLET_STALL_SECONDS=900 to bring it back
+# once the write is proven to land.
+STALL_SECONDS = int(os.environ.get("FINAL_BOOKLET_STALL_SECONDS", "0"))
+
+# The claim guard needs a real window even while the watchdog is off: "another
+# job is running and moved recently" is what keeps one job at a time.
+CLAIM_GUARD_SECONDS = STALL_SECONDS if STALL_SECONDS > 0 else 900
 
 
 def fail_stalled(*, seconds: int | None = None) -> int:
     """Fail jobs whose row has not advanced. Returns how many were failed."""
     limit = STALL_SECONDS if seconds is None else seconds
+    if limit <= 0:
+        # off: see STALL_SECONDS
+        return 0
     with _session() as session:
         rows = session.execute(
             text(
@@ -1090,6 +1102,12 @@ def start_watchdog(interval_seconds: int = 60) -> "threading.Thread":
     exactly that reason.
     """
     import threading
+
+    if STALL_SECONDS <= 0:
+        print("booklet watchdog is off (FINAL_BOOKLET_STALL_SECONDS=0)", flush=True)
+        thread = threading.Thread(target=lambda: None, name="booklet-watchdog-off", daemon=True)
+        thread.start()
+        return thread
 
     def _loop() -> None:
         while True:
